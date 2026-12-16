@@ -1,0 +1,56 @@
+name: payment-platform-local
+
+services:
+  gateway-db:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: gateway_sandbox
+      POSTGRES_USER: gateway_admin
+      POSTGRES_PASSWORD: ${GATEWAY_ADMIN_PASSWORD:?Required}
+    ports:
+      - "127.0.0.1:${GATEWAY_DB_PORT:-15432}:5432"
+    volumes:
+      - gateway_data:/var/lib/postgresql/data
+    networks:
+      - gateway_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gateway_admin -d gateway_sandbox"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    mem_limit: 768m
+    cpus: 1.0
+
+  fake-bank-db:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: fake_bank_sandbox
+      POSTGRES_USER: fakebank_admin
+      POSTGRES_PASSWORD: ${BANK_ADMIN_PASSWORD:?Required}
+    ports:
+      - "127.0.0.1:${FAKE_BANK_DB_PORT:-15433}:5432"
+    volumes:
+      - fake_bank_data:/var/lib/postgresql/data
+    networks:
+      - fake_bank_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fakebank_admin -d fake_bank_sandbox"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    mem_limit: 768m
+    cpus: 1.0
+
+volumes:
+  gateway_data:
+  fake_bank_data:
+
+networks:
+  gateway_network:
+    driver: bridge
+  fake_bank_network:
+    driver: bridge

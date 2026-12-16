@@ -6,8 +6,8 @@
 
 - **Founding Team Size:** 3 members.
 - **Known GitHub Identity:** `@Jainabhi90` (Abhi). Other two founder GitHub identities are not yet recorded.
-- **Dual-Reviewer Policy for Financially Sensitive Changes:** Any change touching payment state machines, evidence verification, ledger posting templates, refunds, settlement, reconciliation, tenant isolation/RLS, or money arithmetic **must** be reviewed and approved by **both** non-author team members.
-- **Maker-Checker Separation:** In both code review and operational workflows, maker and approver must be distinct identities.
+- **Merge Authority:** Any collaborator with write access may merge PRs independently (no enforced branch protection, required approvals, or `CODEOWNERS` gates).
+- **Operational Maker-Checker:** In financial operations (e.g., ledger adjustments and case approvals in V1), maker and approver remain distinct identities in the application.
 
 ## 2. Module Ownership Matrix
 
