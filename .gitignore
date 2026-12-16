@@ -1,0 +1,51 @@
+# Environment files and secrets (keep .env.example tracked)
+.env
+.env.*
+!.env.example
+
+# Private keys, certificates, and credentials
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.jks
+*credentials*.json
+*service-account*.json
+supabase/.temp/
+.supabase/
+
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Node / pnpm / Next.js
+node_modules/
+.pnpm-store/
+**/.next/
+**/dist/
+**/out/
+.turbo/
+
+# Database dumps & local analytical datasets
+*.sql.gz
+*.dump
+*.bak
+*.parquet
+*.arrow
+*.feather
+data/analytics/
+artifacts/
+
+# Logs & temporary files
+*.log
+logs/
+tmp/
+.DS_Store
+
+# IDE / editor local files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~

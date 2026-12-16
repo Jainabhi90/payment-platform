@@ -1,0 +1,15 @@
+.git
+.github
+target
+node_modules
+**/.next
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.parquet
+*.dump
+*.log
+docs
+.DS_Store
