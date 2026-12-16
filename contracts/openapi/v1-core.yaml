@@ -1,0 +1,227 @@
+openapi: 3.1.0
+info:
+  title: Payment & Financial Intelligence Platform — Core V1 Contracts
+  version: 0.1.0
+  description: Shared V1 wire contracts for orders, payment intents, attempts, and canonical error envelopes.
+servers:
+  - url: http://localhost:8080
+    description: Local sandbox API
+paths:
+  /healthz:
+    get:
+      summary: Service health check
+      responses:
+        "200":
+          description: Healthy
+  /v1/orders:
+    post:
+      summary: Create order and initial payment intent
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            minLength: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateOrderRequest"
+      responses:
+        "201":
+          description: Order created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrderResponse"
+        "400":
+          $ref: "#/components/responses/ErrorResponse"
+        "409":
+          $ref: "#/components/responses/ErrorResponse"
+  /v1/payments/{id}/attempts:
+    post:
+      summary: Create and dispatch a payment attempt
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            minLength: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateAttemptRequest"
+      responses:
+        "201":
+          description: Attempt recorded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AttemptResponse"
+        "409":
+          $ref: "#/components/responses/ErrorResponse"
+  /v1/payments/{id}/inquiries:
+    post:
+      summary: Trigger authenticated provider inquiry for an unresolved payment attempt
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Inquiry completed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AttemptResponse"
+        "409":
+          $ref: "#/components/responses/ErrorResponse"
+components:
+  responses:
+    ErrorResponse:
+      description: Canonical error envelope
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+  schemas:
+    EnvironmentMode:
+      type: string
+      enum: [test, live]
+    Currency:
+      type: string
+      enum: [INR]
+    Money:
+      type: object
+      required: [amount_minor, currency]
+      properties:
+        amount_minor:
+          type: string
+          pattern: "^(0|[1-9][0-9]*)$"
+          example: "299900"
+        currency:
+          $ref: "#/components/schemas/Currency"
+    CreateOrderRequest:
+      type: object
+      required: [merchant_reference, amount_minor, currency]
+      properties:
+        merchant_reference:
+          type: string
+          minLength: 1
+          maxLength: 128
+        amount_minor:
+          type: string
+          pattern: "^(0|[1-9][0-9]*)$"
+        currency:
+          $ref: "#/components/schemas/Currency"
+    OrderResponse:
+      type: object
+      required: [id, intent_id, tenant_id, mode, merchant_reference, amount_minor, currency, status, intent_status, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        intent_id:
+          type: string
+          format: uuid
+        tenant_id:
+          type: string
+          format: uuid
+        mode:
+          $ref: "#/components/schemas/EnvironmentMode"
+        merchant_reference:
+          type: string
+        amount_minor:
+          type: string
+          pattern: "^(0|[1-9][0-9]*)$"
+        currency:
+          $ref: "#/components/schemas/Currency"
+        status:
+          type: string
+          enum: [OPEN, EXPIRED, CLOSED]
+        intent_status:
+          type: string
+          enum: [UNPAID, PROCESSING, ACTION_REQUIRED, FAILED, PAID]
+        created_at:
+          type: string
+          format: date-time
+    CreateAttemptRequest:
+      type: object
+      required: [rail]
+      properties:
+        rail:
+          type: string
+          enum: [upi_intent, upi_qr]
+    AttemptResponse:
+      type: object
+      required: [id, intent_id, operation_id, mode, status, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        intent_id:
+          type: string
+          format: uuid
+        operation_id:
+          type: string
+          format: uuid
+        mode:
+          $ref: "#/components/schemas/EnvironmentMode"
+        status:
+          type: string
+          enum: [CREATED, DISPATCHED, PENDING, UNKNOWN, FAILED, SUCCEEDED]
+        created_at:
+          type: string
+          format: date-time
+    FieldError:
+      type: object
+      required: [field, message]
+      properties:
+        field:
+          type: string
+        message:
+          type: string
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, request_id, field_errors]
+          properties:
+            code:
+              type: string
+              enum:
+                - validation_error
+                - invalid_credential
+                - forbidden
+                - resource_not_found
+                - idempotency_conflict
+                - operation_in_progress
+                - capability_unsupported
+                - rate_limited
+                - temporarily_unavailable
+            message:
+              type: string
+            request_id:
+              type: string
+            operation_id:
+              type: string
+            field_errors:
+              type: array
+              items:
+                $ref: "#/components/schemas/FieldError"

@@ -1,0 +1,17 @@
+{
+  "id": "00000000-0000-4000-8000-000000000001",
+  "type": "payment.paid",
+  "schema_version": "1",
+  "mode": "test",
+  "tenant_id": "33333333-3333-4333-8333-333333333333",
+  "occurred_at": "2026-12-16T10:00:00Z",
+  "aggregate_id": "00000000-0000-4000-8000-000000000002",
+  "aggregate_version": 4,
+  "data": {
+    "order_id": "00000000-0000-4000-8000-000000000003",
+    "amount_minor": "299900",
+    "currency": "INR",
+    "status": "PAID",
+    "settlement_status": "EXPECTED"
+  }
+}
