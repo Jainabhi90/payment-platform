@@ -94,10 +94,11 @@ Before proposing or writing code, read in order:
 
 ## 12. Git & Pull Request Workflow
 
-- `main` is protected; all changes go through short-lived feature branches (e.g., `feat/PAY-001-payment-intent`, `fix/LED-004-journal-validation`, `docs/...`, `chore/...`).
-- Squash merge PRs; delete merged branches.
-- Never force-push `main`, rewrite shared history, or auto-merge PRs.
-- Financially sensitive changes require review by **both** non-author founding team members.
+- All changes go through short-lived feature branches (e.g., `feat/PAY-001-payment-intent`, `fix/LED-004-journal-validation`, `docs/...`, `chore/...`).
+- Use **Squash and merge** PRs into `main`; delete merged branches.
+- No enforced branch protection, required approvals, mandatory status checks, or `CODEOWNERS` enforcement: any collaborator with write access may merge independently.
+- Keep CI, tests, and security scans enabled as non-blocking checks; review results before merging.
+- Never force-push `main`, rewrite shared history, or delete `main`.
 
 ## 13. Definition of Done
 

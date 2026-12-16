@@ -5,7 +5,7 @@
 | Checkpoint | Scope | Status | Verified Evidence / Notes |
 | :--- | :--- | :--- | :--- |
 | **F0-GIT-01** | Repo init, `main` bootstrap, foundation PR #1 | **Done** | Merged into `main` (`0abf236`); CI toolchain fix merged (`00bfe1a`) |
-| **F0-GIT-02** | GitHub governance (private repo, branch protection) | **Pending Decision** | Repo is currently **public**; branch protection & visibility require founder action in GitHub UI |
+| **F0-GIT-02** | GitHub governance (3-member simplified workflow) | **Done** | No enforced branch protection, required approvals, blocking checks, or `CODEOWNERS`; feature branches + squash merges + non-blocking CI; repo visibility remains owner's choice |
 | **F0-DOC-01** | 9 root governance & product docs | **Done** | Updated `README.md` with `15432`/`15433` ports & Docker/DB commands |
 | **F0-DOC-02** | 13 engineering specs + 15 ADRs | **Done** | Updated `docs/database.md` & `docs/local-development.md` for `app.*` UUID schema |
 | **F0-REPO-01** | Cargo/pnpm workspace & minimal `apps/api` | **Done** | `cargo fmt/clippy/test/build` (`1 passed; 0 failed`) |

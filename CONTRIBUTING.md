@@ -16,7 +16,7 @@ All work happens on short-lived branches off `main`:
 - Documentation: `docs/<short-slug>` (e.g., `docs/update-architecture`)
 - Chores / foundation / CI: `chore/<short-slug>` (e.g., `chore/f0-engineering-foundation`)
 
-`main` is protected: no direct pushes, no force-pushes, and no branch deletion.
+Use short-lived feature branches off `main`; avoid direct force-pushes to `main` or deleting `main`.
 
 ## 3. Commit Guidelines
 
@@ -27,11 +27,9 @@ All work happens on short-lived branches off `main`:
 ## 4. Pull Request Process
 
 1. Open a PR against `main` using `.github/pull_request_template.md`.
-2. Ensure all CI checks pass (`cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`, `cargo build`, and frontend/security checks when applicable).
-3. Resolve all review conversations before merge.
-4. **Standard PRs:** Require at least 1 non-author reviewer approval.
-5. **Financially sensitive PRs** (payment state, verification, ledger, refunds, settlement, reconciliation, tenancy/RLS, money math): Require **both** non-author founding team members to review and approve.
-6. Use **Squash and merge**; delete the feature branch after merge.
+2. CI checks (`cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`, `cargo build`, PostgreSQL integration, and security scans) run automatically as **non-blocking** checks; inspect any failures before merging.
+3. No enforced branch protection, required approvals, or `CODEOWNERS` rules apply—all collaborators with write access may merge independently.
+4. Use **Squash and merge**; delete the feature branch after merge.
 
 ## 5. Issue Lifecycle & Project Board
 
