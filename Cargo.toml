@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = [
+    "apps/api",
+]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.100.1"
+publish = false
+
+[workspace.dependencies]
+axum = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal"] }
+tracing = "0.1"

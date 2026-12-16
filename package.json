@@ -1,0 +1,15 @@
+{
+  "name": "payment-platform",
+  "private": true,
+  "packageManager": "pnpm@12.3.4",
+  "engines": {
+    "node": ">=22.23.3",
+    "pnpm": ">=12.3.4"
+  },
+  "scripts": {
+    "typecheck": "echo 'No frontend workspace packages yet (pending M1/M2)'",
+    "lint": "echo 'No frontend workspace packages yet (pending M1/M2)'",
+    "test": "echo 'No frontend workspace packages yet (pending M1/M2)'",
+    "build": "echo 'No frontend workspace packages yet (pending M1/M2)'"
+  }
+}
