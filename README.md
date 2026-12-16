@@ -85,17 +85,20 @@ Via `Makefile` or direct CLI:
 - `make test` / `cargo test --workspace --locked` — run Rust workspace tests
 - `make build` / `cargo build --workspace --locked` — build Rust workspace
 - `make check` — run formatting check, Clippy, tests, and build
+- `make docker-up` / `make docker-down` / `make docker-status` / `make docker-logs` — manage local PostgreSQL 17 containers (`compose.local.yaml`, ports `15432` & `15433`)
+- `make db-migrate` / `make db-verify` — apply canonical F0 migrations and verify roles, RLS, pool safety, and fake-bank separation
 
 ## 8. Current Development Status
 
-- **Phase F0 (Engineering Foundation):** In progress on `chore/f0-engineering-foundation`.
-- **Implemented:** Minimal Cargo workspace (`apps/api` with `GET /healthz` and smoke test), root governance docs, engineering specifications, 15 ADRs, `.env.example`, ignore rules, GitHub Actions CI, and workflow templates.
-- **Not yet implemented:** PostgreSQL schema/migrations, Docker Compose, Supabase project, frontend Next.js apps, payment/ledger/recon/routing modules, and V2 analytics.
+- **Phase F0 (Engineering Foundation + Local DB Integration):**
+  - **Implemented & Verified:** Cargo workspace (`apps/api` with `GET /healthz` + smoke test), root governance docs, engineering specs, 15 ADRs, `compose.local.yaml` (PostgreSQL 17.12 on host ports `15432` and `15433`), canonical F0 SQLx migrations (`migrations/gateway/`, `migrations/fake-bank/`), least-privilege roles + RLS + pool-safety verification, isolated backup/restore test, and GitHub Actions CI (Rust + Security + PostgreSQL 17 integration).
+  - **Not yet implemented:** V0 business modules (payment engine, ledger postings, reconciliation, fake-bank API), Next.js frontend apps, and V2 analytics.
 
 ## 9. Setup Blockers & Pending Decisions
 
-- **Local tools missing in current environment:** `gh`, `gitleaks`, `semgrep`, `trivy`, `cargo-audit` are not installed locally.
-- **External references not directly fetched:** The earlier Google Doc and Excalidraw board URLs were not directly accessed; `Payment_Financial_Intelligence_PRD_v2.docx` was read in full as the authoritative baseline.
+- **GitHub repository visibility:** Currently **public** (reported during F0); requires founder decision/action to revert to **Private** per `F0-GIT-02`.
+- **Supabase MCP / Remote Schema:** `supabase_mcp` is unauthenticated in the current session (`404 No such refresh token found`); remote `gfwbcugcycnezguxwfts` (`ap-south-1`, PostgreSQL `17.12`) schema parity has not yet been verified.
+- **Local tools missing in current environment:** `gh`, `sqlx-cli`, `gitleaks`, `semgrep`, `trivy`, and `cargo-audit` are not installed locally (`psql`, `pg_dump`, `pg_restore` are available).
 - **License & IP:** Open-source or proprietary license and IP ownership are **pending founder decisions** (do not assume MIT/Apache).
 - **Module ownership:** Final module owners among the three-member founding team remain unassigned in [ROLES.md](ROLES.md).
 

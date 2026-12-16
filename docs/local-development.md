@@ -1,34 +1,65 @@
 # Local Development Guide
 
-> **Status:** Draft Baseline (F0) — Docker Compose and PostgreSQL are **not yet configured** (deferred to post-F0).
+> **Status:** Active F0 Local Infrastructure (`PostgreSQL 17.12` via `compose.local.yaml`).
 
-## 1. Current F0 Local Setup
+## 1. Toolchain Prerequisites
 
-Verified F0 toolchain:
 - Rust `1.100.1` (`rustup` + `rust-toolchain.toml`)
-- Node.js `v22.23.3` (`.node-version`)
-- pnpm `12.3.4`
+- Node.js `v22.23.3` (`.node-version`) & pnpm `12.3.4`
+- Docker Desktop / Docker Compose
+- PostgreSQL client tools (`psql`, `pg_dump`, `pg_restore`)
 
-Run F0 checks:
+## 2. Port & Database Allocation
+
+Host port `5432` is intentionally avoided to prevent conflicts with existing local PostgreSQL services:
+
+| Service | Host Port | Container Port | Database | Admin Role | Migration Role | Runtime Role |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Gateway DB** | `15432` | `5432` | `gateway_sandbox` | `gateway_admin` | `gateway_migrator` | `gateway_app` |
+| **Fake Bank DB** | `15433` | `5432` | `fake_bank_sandbox` | `fakebank_admin` | `fakebank_migrator` | `fakebank_app` |
+| **Gateway API** | `8080` | — | — | — | — | — |
+| **Fake Bank API** | `8090` | — | — | — | — | — |
+
+## 3. Environment Files (Private, Never Committed)
+
+1. Copy `.env.example` to `.env` and `.env.docker.local` (create `.env.docker.local` with the Docker password/port variables listed in `.env.example`).
+2. Generate distinct strong local passwords for admin, migrator, and runtime roles (`chmod 600 .env .env.docker.local`).
+3. Never commit `.env`, `.env.docker.local`, database dumps, or signing secrets.
+
+## 4. Starting Local Databases & Role Initialization
+
+Start the PostgreSQL 17 containers:
 ```bash
-make check
+make docker-up
+make docker-status
 ```
-Run the minimal API skeleton locally:
+
+For a brand-new volume, initialize the least-privilege non-superuser, non-`BYPASSRLS` roles (using your `.env.docker.local` passwords):
+
+```sql
+-- In gateway_sandbox (as gateway_admin):
+CREATE ROLE gateway_migrator LOGIN PASSWORD '<GATEWAY_MIGRATION_PASSWORD>' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;
+CREATE ROLE gateway_app LOGIN PASSWORD '<GATEWAY_APP_PASSWORD>' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;
+GRANT USAGE, CREATE ON SCHEMA public TO gateway_migrator;
+GRANT USAGE ON SCHEMA public TO gateway_app;
+
+-- In fake_bank_sandbox (as fakebank_admin):
+CREATE ROLE fakebank_migrator LOGIN PASSWORD '<BANK_MIGRATION_PASSWORD>' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;
+CREATE ROLE fakebank_app LOGIN PASSWORD '<BANK_APP_PASSWORD>' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;
+GRANT USAGE, CREATE ON SCHEMA public TO fakebank_migrator;
+GRANT USAGE ON SCHEMA public TO fakebank_app;
+```
+
+## 5. Applying Migrations & Verifying F0 Checks
+
+```bash
+make db-migrate   # Apply migrations/gateway/*.sql and migrations/fake-bank/*.sql
+make db-verify    # Verify runtime role limits, two-tenant RLS, pool safety, and fake-bank separation
+make check        # Run cargo fmt --check, clippy, test, and build
+```
+
+Run the minimal API skeleton:
 ```bash
 cargo run -p api
-# In another terminal:
 curl http://127.0.0.1:8080/healthz
 ```
-
-## 2. Environment Files
-
-- Copy `.env.example` to `.env` for local development (`.env` is gitignored).
-- Never put real bank, Supabase, or production credentials in `.env` or any tracked file.
-
-## 3. Planned Docker-First Stack (Post-F0)
-
-Per [ADR-0009](adr/ADR-0009-docker-first-development.md), upcoming M0/M1 work will add Docker Compose under `infrastructure/` for:
-- Gateway PostgreSQL + independent Fake Bank PostgreSQL (named volumes).
-- Gateway API, Worker, Fake Bank, and Next.js surfaces.
-- Local object storage (artifact port) and local mail sink.
-- One start command with health checks, SQLx migrations, and deterministic synthetic seed data.

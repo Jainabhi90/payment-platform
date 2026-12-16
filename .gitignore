@@ -31,6 +31,8 @@ node_modules/
 *.sql.gz
 *.dump
 *.bak
+*.backup
+backups/
 *.parquet
 *.arrow
 *.feather
