@@ -1,8 +1,15 @@
+use core::future::Future;
+use core::pin::Pin;
+use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
 use domain::{
     AccountId, AttemptId, AttemptStatus, Currency, EconomicEventId, EconomicEventIdentity,
-    EconomicEventKind, EnvironmentMode, EvidenceId, IntentId, IntentStatus, JournalDirection,
-    JournalEntryInput, JournalId, JournalLineInput, LedgerValidationError, MAX_MONEY_MINOR, Money,
-    MoneyError, OperationId, OrderId, TenantContext, TenantId, Uuid,
+    EconomicEventKind, EnvironmentMode, EvidenceId, EvidenceNamespace, InitiatePaymentCmd,
+    InitiateRefundCmd, InquirePaymentQuery, InquireRefundQuery, IntentId, IntentStatus,
+    JournalDirection, JournalEntryInput, JournalId, JournalLineInput, LedgerTxPort,
+    LedgerValidationError, MAX_MONEY_MINOR, Money, MoneyError, NormalizedEvidence,
+    NormalizedOutcome, NormalizedProviderResponse, OperationId, OrderId, PortError,
+    ProviderCapabilities, ProviderPort, RefundId, TenantContext, TenantId, Uuid,
 };
 
 #[test]
@@ -26,7 +33,16 @@ fn money_inr_bounds_and_checked_arithmetic() {
     let max = Money::inr(MAX_MONEY_MINOR).expect("max valid");
     assert_eq!(max.checked_add(b), Err(MoneyError::OutOfBounds));
     assert_eq!(max.checked_mul_i64(2), Err(MoneyError::OutOfBounds));
+    assert_eq!(max.checked_mul_i64(1_000_000), Err(MoneyError::Overflow));
     assert_eq!(a.checked_mul_i64(-1), Err(MoneyError::NegativeAmount));
+    assert_eq!(
+        Money::from_digit_str("9223372036854775807", Currency::Inr),
+        Err(MoneyError::OutOfBounds)
+    );
+    assert_eq!(
+        Money::from_digit_str("99999999999999999999999999", Currency::Inr),
+        Err(MoneyError::OutOfBounds)
+    );
 }
 
 #[test]
@@ -216,4 +232,246 @@ fn journal_validation_enforces_balance_lines_and_scope() {
         scope_mismatch.validate(),
         Err(LedgerValidationError::ScopeMismatch)
     );
+}
+
+fn block_on_ready<F: Future + Send>(fut: F) -> F::Output {
+    fn noop_raw_waker() -> RawWaker {
+        fn clone(_: *const ()) -> RawWaker {
+            noop_raw_waker()
+        }
+        fn noop(_: *const ()) {}
+        const VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+        RawWaker::new(core::ptr::null(), &VTABLE)
+    }
+
+    // SAFETY: vtable functions are no-ops and do not dereference the null data pointer.
+    let waker = unsafe { Waker::from_raw(noop_raw_waker()) };
+    let mut cx = Context::from_waker(&waker);
+    let mut pinned = Box::pin(fut);
+    match Pin::as_mut(&mut pinned).poll(&mut cx) {
+        Poll::Ready(val) => val,
+        Poll::Pending => panic!("test future unexpectedly returned Poll::Pending"),
+    }
+}
+
+struct MockProvider;
+
+impl ProviderPort for MockProvider {
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities {
+            provider_key: "fake_bank_a".to_string(),
+            supported_currencies: vec![Currency::Inr],
+            min_amount: Money::inr(100).expect("min"),
+            max_amount: Money::inr(10_000_000).expect("max"),
+            supports_authenticated_inquiry: true,
+            supports_idempotent_initiation: true,
+            supports_refunds: true,
+            supports_payouts: false,
+        }
+    }
+
+    async fn initiate_payment(
+        &self,
+        cmd: InitiatePaymentCmd,
+    ) -> Result<NormalizedProviderResponse, PortError> {
+        Ok(NormalizedProviderResponse {
+            outcome: NormalizedOutcome::Pending,
+            is_final: false,
+            provider_ref: Some(format!("ref_{}", cmd.operation_id)),
+            raw_code: Some("PENDING".to_string()),
+            mode: cmd.tenant.mode(),
+            observed_at_rfc3339: "2026-12-16T10:00:00Z".to_string(),
+            provider_timestamp_rfc3339: None,
+            raw_sha256: [0u8; 32],
+        })
+    }
+
+    async fn inquire_payment(
+        &self,
+        query: InquirePaymentQuery,
+    ) -> Result<NormalizedEvidence, PortError> {
+        let evidence_id: EvidenceId = "55555555-5555-4555-8555-555555555555"
+            .parse()
+            .expect("evidence id");
+        Ok(NormalizedEvidence {
+            evidence_id,
+            provider_credit_id: query
+                .provider_ref
+                .unwrap_or_else(|| "utr_example".to_string()),
+            namespace: EvidenceNamespace {
+                provider: "fake_bank_a".to_string(),
+                account_ref: "acct_01".to_string(),
+                mode: query.tenant.mode(),
+            },
+            outcome: NormalizedOutcome::Succeeded,
+            is_final: true,
+            amount: Money::inr(299_900).expect("amount"),
+            raw_sha256: [1u8; 32],
+            raw_code: Some("00".to_string()),
+            provider_timestamp_rfc3339: Some("2026-12-16T10:00:01Z".to_string()),
+            observed_at_rfc3339: "2026-12-16T10:00:02Z".to_string(),
+        })
+    }
+
+    async fn initiate_refund(
+        &self,
+        cmd: InitiateRefundCmd,
+    ) -> Result<NormalizedProviderResponse, PortError> {
+        Ok(NormalizedProviderResponse {
+            outcome: NormalizedOutcome::Pending,
+            is_final: false,
+            provider_ref: Some(format!("rref_{}", cmd.operation_id)),
+            raw_code: None,
+            mode: cmd.tenant.mode(),
+            observed_at_rfc3339: "2026-12-16T10:00:03Z".to_string(),
+            provider_timestamp_rfc3339: None,
+            raw_sha256: [2u8; 32],
+        })
+    }
+
+    async fn inquire_refund(
+        &self,
+        query: InquireRefundQuery,
+    ) -> Result<NormalizedEvidence, PortError> {
+        let evidence_id: EvidenceId = "66666666-6666-4666-8666-666666666666"
+            .parse()
+            .expect("evidence id");
+        Ok(NormalizedEvidence {
+            evidence_id,
+            provider_credit_id: query
+                .provider_refund_ref
+                .unwrap_or_else(|| "r_utr_example".to_string()),
+            namespace: EvidenceNamespace {
+                provider: "fake_bank_a".to_string(),
+                account_ref: "acct_01".to_string(),
+                mode: query.tenant.mode(),
+            },
+            outcome: NormalizedOutcome::Succeeded,
+            is_final: true,
+            amount: Money::inr(299_900).expect("amount"),
+            raw_sha256: [3u8; 32],
+            raw_code: Some("00".to_string()),
+            provider_timestamp_rfc3339: Some("2026-12-16T10:00:04Z".to_string()),
+            observed_at_rfc3339: "2026-12-16T10:00:05Z".to_string(),
+        })
+    }
+}
+
+struct MockLedgerTx {
+    posted: Vec<JournalId>,
+}
+
+impl LedgerTxPort for MockLedgerTx {
+    async fn post_journal(&mut self, entry: JournalEntryInput) -> Result<JournalId, PortError> {
+        entry
+            .validate()
+            .map_err(|err| PortError::Validation(err.to_string()))?;
+        self.posted.push(entry.journal_id);
+        Ok(entry.journal_id)
+    }
+}
+
+#[test]
+fn provider_and_ledger_ports_satisfy_send_and_ergonomics() {
+    let tenant_id: TenantId = "33333333-3333-4333-8333-333333333333"
+        .parse()
+        .expect("tenant");
+    let order_id: OrderId = "11111111-1111-4111-8111-111111111111"
+        .parse()
+        .expect("order");
+    let attempt_id: AttemptId = "22222222-2222-4222-8222-222222222222"
+        .parse()
+        .expect("attempt");
+    let operation_id: OperationId = "44444444-4444-4444-8444-444444444444".parse().expect("op");
+    let refund_id: RefundId = "77777777-7777-4777-8777-777777777777"
+        .parse()
+        .expect("refund");
+    let journal_id: JournalId = "88888888-8888-4888-8888-888888888888"
+        .parse()
+        .expect("journal");
+    let event_id: EconomicEventId = "99999999-9999-4999-8999-999999999999"
+        .parse()
+        .expect("event");
+    let acct_a: AccountId = "aaaa1111-1111-4111-8111-111111111111"
+        .parse()
+        .expect("acct a");
+    let acct_b: AccountId = "bbbb1111-1111-4111-8111-111111111111"
+        .parse()
+        .expect("acct b");
+
+    let tenant = TenantContext::new(tenant_id, EnvironmentMode::Test);
+    let provider = MockProvider;
+    assert!(provider.capabilities().supports_authenticated_inquiry);
+
+    let init = block_on_ready(provider.initiate_payment(InitiatePaymentCmd {
+        tenant,
+        order_id,
+        attempt_id,
+        operation_id,
+        idempotency_key: "idem_01".to_string(),
+        amount: Money::inr(299_900).expect("amt"),
+        order_ref: "ord_ref_01".to_string(),
+        timeout_ms: 5_000,
+    }))
+    .expect("initiate_payment");
+    assert_eq!(init.outcome, NormalizedOutcome::Pending);
+    assert!(!init.is_final);
+
+    let ev = block_on_ready(provider.inquire_payment(InquirePaymentQuery {
+        tenant,
+        attempt_id,
+        operation_id,
+        provider_ref: init.provider_ref,
+    }))
+    .expect("inquire_payment");
+    assert_eq!(ev.outcome, NormalizedOutcome::Succeeded);
+    assert!(ev.is_final);
+
+    let refund_init = block_on_ready(provider.initiate_refund(InitiateRefundCmd {
+        tenant,
+        refund_id,
+        operation_id,
+        idempotency_key: "idem_ref_01".to_string(),
+        amount: Money::inr(299_900).expect("amt"),
+        provider_payment_ref: "utr_01".to_string(),
+    }))
+    .expect("initiate_refund");
+    assert_eq!(refund_init.outcome, NormalizedOutcome::Pending);
+
+    let refund_ev = block_on_ready(provider.inquire_refund(InquireRefundQuery {
+        tenant,
+        refund_id,
+        operation_id,
+        provider_refund_ref: refund_init.provider_ref,
+    }))
+    .expect("inquire_refund");
+    assert_eq!(refund_ev.outcome, NormalizedOutcome::Succeeded);
+
+    let mut ledger = MockLedgerTx { posted: Vec::new() };
+    let posted_id = block_on_ready(ledger.post_journal(JournalEntryInput {
+        journal_id,
+        tenant,
+        source_event: EconomicEventIdentity {
+            event_id,
+            tenant_id,
+            mode: EnvironmentMode::Test,
+            kind: EconomicEventKind::PaymentCaptured,
+            template_version: 1,
+        },
+        lines: vec![
+            JournalLineInput {
+                account_id: acct_a,
+                direction: JournalDirection::Debit,
+                amount: Money::inr(299_900).expect("amt"),
+            },
+            JournalLineInput {
+                account_id: acct_b,
+                direction: JournalDirection::Credit,
+                amount: Money::inr(299_900).expect("amt"),
+            },
+        ],
+    }))
+    .expect("post_journal");
+    assert_eq!(posted_id, journal_id);
+    assert_eq!(ledger.posted, vec![journal_id]);
 }

@@ -3,7 +3,7 @@ pub mod events;
 pub mod money;
 
 pub use error::{ErrorBody, ErrorCode, ErrorEnvelope, FieldError};
-pub use events::{EventEnvelope, EventType, ModeDto, PaymentEventData};
+pub use events::{EventEnvelope, EventType, ExportManifestDto, ModeDto, PaymentEventData};
 pub use money::{MoneyDto, MoneyDtoError};
 
 #[cfg(test)]

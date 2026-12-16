@@ -1,5 +1,6 @@
 use contracts::{
-    ErrorCode, ErrorEnvelope, EventEnvelope, EventType, ModeDto, MoneyDto, PaymentEventData,
+    ErrorCode, ErrorEnvelope, EventEnvelope, EventType, ExportManifestDto, ModeDto, MoneyDto,
+    PaymentEventData,
 };
 use domain::{EnvironmentMode, Money};
 
@@ -50,4 +51,15 @@ fn error_envelope_and_event_envelope_construct_cleanly() {
     };
     assert_eq!(evt.aggregate_version, 4);
     assert_eq!(evt.mode, ModeDto::Test);
+
+    let manifest = ExportManifestDto {
+        manifest_id: "00000000-0000-4000-8000-000000000010".to_string(),
+        tenant_id: "33333333-3333-4333-8333-333333333333".to_string(),
+        mode: ModeDto::Test,
+        schema_version: "1".to_string(),
+        exported_at: "2026-12-16T10:00:00Z".to_string(),
+        row_count: 1,
+        sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string(),
+    };
+    assert_eq!(manifest.row_count, 1);
 }
