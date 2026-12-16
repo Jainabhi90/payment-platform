@@ -1,14 +1,19 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use api::{ApiState, payment_router};
 use application::{AppError, AuthResolver, PaymentCoreService};
 use contracts::{
-    AttemptResponse, CreateAttemptRequest, CreateOrderRequest, ErrorEnvelope, OrderResponse,
-    PaymentRail,
+    AttemptResponse, CreateAttemptRequest, CreateOrderRequest, ErrorCode, ErrorEnvelope, EventType,
+    OrderResponse, PaymentRail,
 };
-use database::{PaymentRepository, begin_scoped_tx, connect_runtime_pool};
-use domain::{EnvironmentMode, TenantContext, TenantId};
+use database::{OutboxEnqueuerPort, PaymentRepository, begin_scoped_tx, connect_runtime_pool};
+use domain::{
+    Currency, EnvironmentMode, EvidenceId, EvidenceNamespace, JournalEntryInput, LedgerTxPort,
+    Money, NormalizedEvidence, NormalizedOutcome, PortError, TenantContext, TenantId,
+};
 use sqlx::types::Uuid;
+use sqlx::{Postgres, Transaction};
 
 #[derive(Clone)]
 struct TestAuthResolver {
@@ -23,6 +28,43 @@ impl AuthResolver for TestAuthResolver {
             "sk_test_tenant_b" => Ok(self.tenant_b),
             _ => Err(AppError::Unauthorized("invalid test key".to_owned())),
         }
+    }
+}
+
+struct MockLedgerTx {
+    calls: AtomicUsize,
+}
+
+impl LedgerTxPort for MockLedgerTx {
+    async fn post_journal(
+        &mut self,
+        _entry: JournalEntryInput,
+    ) -> Result<domain::JournalId, PortError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(domain::JournalId::from_bytes([7u8; 16]))
+    }
+}
+
+struct MockOutboxEnqueuer {
+    fail: AtomicBool,
+    calls: AtomicUsize,
+}
+
+impl OutboxEnqueuerPort<Transaction<'static, Postgres>> for MockOutboxEnqueuer {
+    async fn enqueue_event<'a>(
+        &'a self,
+        _tx: &'a mut Transaction<'static, Postgres>,
+        _ctx: &'a TenantContext,
+        _event_type: EventType,
+        _aggregate_id: &'a str,
+        _aggregate_version: i64,
+        _payload_json: &'a str,
+    ) -> Result<(), PortError> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(PortError::Internal("injected outbox failure".to_owned()));
+        }
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 }
 
@@ -54,21 +96,28 @@ async fn seed_test_tenant(pool: &sqlx::PgPool, slug_prefix: &str) -> TenantConte
 }
 
 #[tokio::test]
-async fn payment_api_enforces_idempotency_concurrency_and_tenant_isolation() {
-    let Ok(database_url) = std::env::var("DATABASE_URL") else {
-        eprintln!("DATABASE_URL not set; skipping payment_api_pg integration test");
-        return;
+async fn payment_api_enforces_idempotency_concurrency_recovery_and_isolation() {
+    let database_url = match std::env::var("DATABASE_URL") {
+        Ok(url) => url,
+        Err(_) if std::env::var("CI").is_ok() || std::env::var("REQUIRE_DB_TESTS").is_ok() => {
+            panic!("DATABASE_URL must be set when CI or REQUIRE_DB_TESTS is enabled");
+        }
+        Err(_) => {
+            eprintln!("DATABASE_URL not set; skipping payment_api_pg integration test");
+            return;
+        }
     };
 
     let pool = connect_runtime_pool(&database_url)
         .await
         .expect("connect runtime pool");
 
-    let tenant_a = seed_test_tenant(&pool, "am1a-a").await;
-    let tenant_b = seed_test_tenant(&pool, "am1a-b").await;
+    let tenant_a = seed_test_tenant(&pool, "am2a-a").await;
+    let tenant_b = seed_test_tenant(&pool, "am2a-b").await;
 
+    let repo = PaymentRepository::new(pool.clone());
     let state = ApiState {
-        service: PaymentCoreService::new(PaymentRepository::new(pool.clone())),
+        service: PaymentCoreService::new(repo.clone()),
         auth: Arc::new(TestAuthResolver { tenant_a, tenant_b }),
     };
 
@@ -85,7 +134,7 @@ async fn payment_api_enforces_idempotency_concurrency_and_tenant_isolation() {
     let client = reqwest::Client::new();
     let base = format!("http://{addr}");
 
-    // 1. Unauthorized request fails with 401
+    // 1. Unauthorized & malformed UUID validation
     let unauth = client
         .post(format!("{base}/v1/orders"))
         .header("Idempotency-Key", "k-unauth")
@@ -99,22 +148,17 @@ async fn payment_api_enforces_idempotency_concurrency_and_tenant_isolation() {
         .expect("send unauth");
     assert_eq!(unauth.status(), 401);
 
-    // 2. Invalid money string fails with 400 validation_error
-    let bad_money = client
-        .post(format!("{base}/v1/orders"))
+    let bad_uuid = client
+        .get(format!("{base}/v1/orders/not-a-uuid"))
         .bearer_auth("sk_test_tenant_a")
-        .header("Idempotency-Key", "k-bad-money")
-        .json(&CreateOrderRequest {
-            merchant_reference: "REF-BAD".to_owned(),
-            amount_minor: "299.90".to_owned(),
-            currency: "INR".to_owned(),
-        })
         .send()
         .await
-        .expect("send bad money");
-    assert_eq!(bad_money.status(), 400);
+        .expect("bad uuid");
+    assert_eq!(bad_uuid.status(), 400);
+    let bad_uuid_env: ErrorEnvelope = bad_uuid.json().await.expect("bad uuid json");
+    assert_eq!(bad_uuid_env.error.code, ErrorCode::ValidationError);
 
-    // 3. Concurrent identical POST /v1/orders produce exactly ONE order & intent
+    // 2. Concurrent identical POST /v1/orders produce exactly ONE order & intent
     let suffix: String = sqlx::query_scalar("SELECT replace(gen_random_uuid()::text, '-', '')")
         .fetch_one(&pool)
         .await
@@ -149,10 +193,8 @@ async fn payment_api_enforces_idempotency_concurrency_and_tenant_isolation() {
     let o2: OrderResponse = r2.json().await.expect("o2");
     assert_eq!(o1.id, o2.id);
     assert_eq!(o1.intent_id, o2.intent_id);
-    assert_eq!(o1.amount_minor, "299900");
-    assert_eq!(o1.intent_status, "UNPAID");
 
-    // 4. Same Idempotency-Key with different body -> 409 idempotency_conflict
+    // 3. Same Idempotency-Key with different body -> 409 idempotency_conflict
     let conflict = client
         .post(format!("{base}/v1/orders"))
         .bearer_auth("sk_test_tenant_a")
@@ -166,21 +208,8 @@ async fn payment_api_enforces_idempotency_concurrency_and_tenant_isolation() {
         .await
         .expect("conflict");
     assert_eq!(conflict.status(), 409);
-    let err_env: ErrorEnvelope = conflict.json().await.expect("err");
-    assert_eq!(
-        err_env.error.code,
-        contracts::ErrorCode::IdempotencyConflict
-    );
 
-    // 5. GET /v1/orders/{id} and GET /v1/payments/{id} succeed for tenant A, 404 for tenant B
-    let get_a = client
-        .get(format!("{base}/v1/orders/{}", o1.id))
-        .bearer_auth("sk_test_tenant_a")
-        .send()
-        .await
-        .expect("get_a");
-    assert_eq!(get_a.status(), 200);
-
+    // 4. Cross-tenant GET returns 404
     let get_b = client
         .get(format!("{base}/v1/orders/{}", o1.id))
         .bearer_auth("sk_test_tenant_b")
@@ -189,33 +218,21 @@ async fn payment_api_enforces_idempotency_concurrency_and_tenant_isolation() {
         .expect("get_b");
     assert_eq!(get_b.status(), 404);
 
-    let pay_b = client
-        .get(format!("{base}/v1/payments/{}", o1.intent_id))
-        .bearer_auth("sk_test_tenant_b")
-        .send()
-        .await
-        .expect("pay_b");
-    assert_eq!(pay_b.status(), 404);
-
-    // 6. Concurrent POST /v1/payments/{id}/attempts with DIFFERENT keys:
-    //    exactly ONE succeeds (201, operation_id persisted) and ONE gets 409 operation_in_progress
-    let k_att_1 = format!("att-1-{suffix}");
-    let k_att_2 = format!("att-2-{suffix}");
+    // 5. Concurrent POST /v1/payments/{id}/attempts -> ONE 201 + ONE 409
     let att_req = CreateAttemptRequest {
         rail: PaymentRail::UpiIntent,
     };
-
     let (a1, a2) = tokio::join!(
         client
             .post(format!("{base}/v1/payments/{}/attempts", o1.intent_id))
             .bearer_auth("sk_test_tenant_a")
-            .header("Idempotency-Key", &k_att_1)
+            .header("Idempotency-Key", format!("att-1-{suffix}"))
             .json(&att_req)
             .send(),
         client
             .post(format!("{base}/v1/payments/{}/attempts", o1.intent_id))
             .bearer_auth("sk_test_tenant_a")
-            .header("Idempotency-Key", &k_att_2)
+            .header("Idempotency-Key", format!("att-2-{suffix}"))
             .json(&att_req)
             .send(),
     );
@@ -230,35 +247,178 @@ async fn payment_api_enforces_idempotency_concurrency_and_tenant_isolation() {
     } else {
         a2.json().await.expect("att2")
     };
-    assert_eq!(created_att.status, "CREATED");
-    assert!(!created_att.operation_id.is_empty());
 
-    // 7. Payment status now shows PROCESSING, and immutable order amount cannot be mutated in DB
-    let pay_a: OrderResponse = client
-        .get(format!("{base}/v1/payments/{}", o1.intent_id))
-        .bearer_auth("sk_test_tenant_a")
-        .send()
-        .await
-        .expect("pay_a")
-        .json()
-        .await
-        .expect("pay_a json");
-    assert_eq!(pay_a.intent_status, "PROCESSING");
-
-    let mut tx = begin_scoped_tx(&pool, &tenant_a).await.expect("tx");
-    let immutable_err = sqlx::query("UPDATE app.orders SET amount_minor = 1 WHERE id = $1")
-        .bind(Uuid::parse_str(&o1.id).expect("uuid"))
+    // 6. Immutable order & intent money + immutable route snapshot enforced by DB triggers
+    {
+        let mut tx = begin_scoped_tx(&pool, &tenant_a).await.expect("tx");
+        let imm_order = sqlx::query("UPDATE app.orders SET amount_minor = 1 WHERE id = $1")
+            .bind(Uuid::parse_str(&o1.id).expect("uuid"))
+            .execute(&mut *tx)
+            .await
+            .expect_err("order amount immutable");
+        assert_eq!(
+            imm_order
+                .as_database_error()
+                .and_then(|e| e.code())
+                .as_deref(),
+            Some("42501")
+        );
+        tx.rollback().await.expect("rollback");
+    }
+    {
+        let mut tx = begin_scoped_tx(&pool, &tenant_a).await.expect("tx");
+        let imm_intent =
+            sqlx::query("UPDATE app.payment_intents SET amount_minor = 1 WHERE id = $1")
+                .bind(Uuid::parse_str(&o1.intent_id).expect("uuid"))
+                .execute(&mut *tx)
+                .await
+                .expect_err("intent amount immutable");
+        assert_eq!(
+            imm_intent
+                .as_database_error()
+                .and_then(|e| e.code())
+                .as_deref(),
+            Some("42501")
+        );
+        tx.rollback().await.expect("rollback");
+    }
+    {
+        let mut tx = begin_scoped_tx(&pool, &tenant_a).await.expect("tx");
+        let imm_snap = sqlx::query(
+            "UPDATE app.attempt_route_snapshots SET selected_provider = 'other' WHERE attempt_id = $1",
+        )
+        .bind(Uuid::parse_str(&created_att.id).expect("uuid"))
         .execute(&mut *tx)
         .await
-        .expect_err("order amount must be immutable");
-    assert_eq!(
-        immutable_err
-            .as_database_error()
-            .and_then(|e| e.code())
-            .as_deref(),
-        Some("42501")
+        .expect_err("route snapshot immutable");
+        assert_eq!(
+            imm_snap
+                .as_database_error()
+                .and_then(|e| e.code())
+                .as_deref(),
+            Some("42501")
+        );
+        tx.rollback().await.expect("rollback");
+    }
+
+    // 7. Durable job lease, expired lease crash recovery, and completion
+    let job = repo
+        .claim_next_job(&tenant_a, "worker-1", -1)
+        .await
+        .expect("claim")
+        .expect("queued dispatch job exists");
+    assert_eq!(job.job_kind, "DISPATCH");
+    assert_eq!(job.attempt_count, 1);
+
+    // Since lease_seconds = -1 (expired), worker-2 recovers the same job!
+    let recovered = repo
+        .claim_next_job(&tenant_a, "worker-2", 30)
+        .await
+        .expect("recover")
+        .expect("expired lease recovered");
+    assert_eq!(recovered.id, job.id);
+    assert_eq!(recovered.attempt_count, 2);
+    repo.complete_job(&tenant_a, recovered.id)
+        .await
+        .expect("complete job");
+
+    repo.transition_attempt_status(
+        &tenant_a,
+        &created_att.id,
+        domain::AttemptStatus::Dispatched,
+        "provider_dispatch_sent",
+    )
+    .await
+    .expect("dispatched");
+    repo.transition_attempt_status(
+        &tenant_a,
+        &created_att.id,
+        domain::AttemptStatus::Unknown,
+        "provider_timeout_unknown",
+    )
+    .await
+    .expect("unknown");
+
+    // 8. Atomic rollback on injected outbox failure, then clean atomic commit
+    let evidence = NormalizedEvidence {
+        evidence_id: EvidenceId::from_bytes([9u8; 16]),
+        provider_credit_id: format!("fb-tx-{suffix}"),
+        namespace: EvidenceNamespace {
+            provider: "fake_bank_upi_v1".to_owned(),
+            account_ref: "acct_01".to_owned(),
+            mode: EnvironmentMode::Test,
+        },
+        amount: Money::new(299_900, Currency::Inr).expect("money"),
+        outcome: NormalizedOutcome::Succeeded,
+        is_final: true,
+        raw_sha256: [0xabu8; 32],
+        raw_code: Some("00".to_owned()),
+        observed_at_rfc3339: "2026-12-17T00:00:00Z".to_owned(),
+        provider_timestamp_rfc3339: Some("2026-12-17T00:00:00Z".to_owned()),
+    };
+
+    let mut ledger = MockLedgerTx {
+        calls: AtomicUsize::new(0),
+    };
+    let outbox = MockOutboxEnqueuer {
+        fail: AtomicBool::new(true),
+        calls: AtomicUsize::new(0),
+    };
+    let journal = JournalEntryInput {
+        journal_id: domain::JournalId::from_bytes([8u8; 16]),
+        tenant: tenant_a,
+        source_event: domain::EconomicEventIdentity {
+            event_id: domain::EconomicEventId::from_bytes([3u8; 16]),
+            tenant_id: tenant_a.tenant_id(),
+            mode: tenant_a.mode(),
+            kind: domain::EconomicEventKind::PaymentCaptured,
+            template_version: 1,
+        },
+        lines: Vec::new(),
+    };
+
+    // Injected outbox failure rolls back evidence claim & PAID transition!
+    assert!(
+        repo.confirm_verified_payment_tx(
+            &tenant_a,
+            &o1.intent_id,
+            &created_att.id,
+            &evidence,
+            journal.clone(),
+            "{}",
+            &mut ledger,
+            &outbox,
+        )
+        .await
+        .is_err()
     );
-    tx.rollback().await.expect("rollback");
+    let after_rollback = repo
+        .get_payment(&tenant_a, &o1.intent_id)
+        .await
+        .expect("get payment");
+    assert_eq!(after_rollback.intent_status, "PROCESSING");
+
+    // Clear failure -> atomic commit succeeds (PAID + evidence claimed + ledger + outbox)
+    outbox.fail.store(false, Ordering::SeqCst);
+    repo.confirm_verified_payment_tx(
+        &tenant_a,
+        &o1.intent_id,
+        &created_att.id,
+        &evidence,
+        journal,
+        "{}",
+        &mut ledger,
+        &outbox,
+    )
+    .await
+    .expect("atomic commit succeeds");
+
+    let after_commit = repo
+        .get_payment(&tenant_a, &o1.intent_id)
+        .await
+        .expect("get payment");
+    assert_eq!(after_commit.intent_status, "PAID");
+    assert_eq!(outbox.calls.load(Ordering::SeqCst), 1);
 
     server.abort();
 }

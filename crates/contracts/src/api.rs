@@ -51,3 +51,48 @@ pub struct AttemptResponse {
     pub status: String,
     pub created_at: String,
 }
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+pub fn serialize_order_json(o: &OrderResponse) -> String {
+    format!(
+        "{{\"id\":{},\"intent_id\":{},\"tenant_id\":{},\"mode\":{},\"merchant_reference\":{},\"amount_minor\":{},\"currency\":{},\"status\":{},\"intent_status\":{},\"created_at\":{}}}",
+        json_escape(&o.id),
+        json_escape(&o.intent_id),
+        json_escape(&o.tenant_id),
+        json_escape(&o.mode),
+        json_escape(&o.merchant_reference),
+        json_escape(&o.amount_minor),
+        json_escape(&o.currency),
+        json_escape(&o.status),
+        json_escape(&o.intent_status),
+        json_escape(&o.created_at),
+    )
+}
+
+pub fn serialize_attempt_json(a: &AttemptResponse) -> String {
+    format!(
+        "{{\"id\":{},\"intent_id\":{},\"operation_id\":{},\"mode\":{},\"status\":{},\"created_at\":{}}}",
+        json_escape(&a.id),
+        json_escape(&a.intent_id),
+        json_escape(&a.operation_id),
+        json_escape(&a.mode),
+        json_escape(&a.status),
+        json_escape(&a.created_at),
+    )
+}

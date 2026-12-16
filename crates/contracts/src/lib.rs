@@ -5,6 +5,7 @@ pub mod money;
 
 pub use api::{
     AttemptResponse, CreateAttemptRequest, CreateOrderRequest, OrderResponse, PaymentRail,
+    serialize_attempt_json, serialize_order_json,
 };
 pub use error::{ErrorBody, ErrorCode, ErrorEnvelope, FieldError};
 pub use events::{EventEnvelope, EventType, ExportManifestDto, ModeDto, PaymentEventData};

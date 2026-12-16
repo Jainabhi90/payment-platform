@@ -6,11 +6,15 @@ use std::str::FromStr;
 
 #[tokio::test]
 async fn pg_pool_enforces_tenant_isolation_across_connection_reuse() {
-    let Ok(database_url) = std::env::var("DATABASE_URL") else {
-        eprintln!(
-            "DATABASE_URL not set; skipping PgPool integration test (set DATABASE_URL to run)"
-        );
-        return;
+    let database_url = match std::env::var("DATABASE_URL") {
+        Ok(url) => url,
+        Err(_) if std::env::var("CI").is_ok() || std::env::var("REQUIRE_DB_TESTS").is_ok() => {
+            panic!("DATABASE_URL must be set when CI or REQUIRE_DB_TESTS is enabled");
+        }
+        Err(_) => {
+            eprintln!("DATABASE_URL not set; skipping PgPool integration test");
+            return;
+        }
     };
 
     let opts = PgConnectOptions::from_str(&database_url)

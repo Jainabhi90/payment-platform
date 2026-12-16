@@ -121,7 +121,7 @@ jobs:
           PGPASSWORD_GW: ci_gateway_admin_pw
           PGPASSWORD_FB: ci_fb_mig_pw
         run: |
-          for f in migrations/gateway/000*.sql; do
+          for f in migrations/gateway/*.sql; do
             echo "Applying $f"
             PGPASSWORD="$PGPASSWORD_GW" psql -h 127.0.0.1 -p 15432 -U gateway_admin -d gateway_sandbox -v ON_ERROR_STOP=1 -f "$f"
           done
@@ -152,6 +152,7 @@ jobs:
       - name: Run Rust PgPool tenant isolation test
         env:
           DATABASE_URL: postgres://gateway_app:ci_gw_app_pw@127.0.0.1:15432/gateway_sandbox
+          REQUIRE_DB_TESTS: "1"
         run: cargo test --workspace --locked
 
   # Pending post-F0 jobs (not enabled until actual packages/infra exist):

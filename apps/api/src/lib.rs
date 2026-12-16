@@ -7,10 +7,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use contracts::{
-    AttemptResponse, CreateAttemptRequest, CreateOrderRequest, ErrorEnvelope, OrderResponse,
-};
-use database::DbError;
+use contracts::{CreateAttemptRequest, CreateOrderRequest, ErrorEnvelope};
 use domain::TenantContext;
 use serde::Serialize;
 
@@ -39,7 +36,7 @@ pub fn app_router() -> Router {
     Router::new().route("/healthz", get(healthz))
 }
 
-/// Build the full A-M1A payment core router with auth resolver and PostgreSQL service.
+/// Build the A-M2A payment core router with auth resolver and PostgreSQL service.
 pub fn payment_router<A>(state: ApiState<A>) -> Router
 where
     A: AuthResolver + Send + Sync + 'static,
@@ -77,9 +74,7 @@ async fn create_order<A: AuthResolver>(
 
     match state
         .service
-        .create_order(&ctx, idempotency_key, &req, |resp| {
-            Ok(serialize_order_json(resp))
-        })
+        .create_order(&ctx, idempotency_key, &req)
         .await
     {
         Ok(outcome) => (
@@ -126,9 +121,7 @@ async fn prepare_attempt<A: AuthResolver>(
 
     match state
         .service
-        .prepare_attempt(&ctx, &intent_id, idempotency_key, &req, |resp| {
-            Ok(serialize_attempt_json(resp))
-        })
+        .prepare_attempt(&ctx, &intent_id, idempotency_key, &req)
         .await
     {
         Ok(outcome) => (
@@ -187,55 +180,6 @@ fn app_error_response(err: AppError, request_id: &str) -> Response {
     let status = StatusCode::from_u16(status_u16).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (status, Json(envelope)).into_response()
 }
-
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-fn serialize_order_json(o: &OrderResponse) -> String {
-    format!(
-        "{{\"id\":{},\"intent_id\":{},\"tenant_id\":{},\"mode\":{},\"merchant_reference\":{},\"amount_minor\":{},\"currency\":{},\"status\":{},\"intent_status\":{},\"created_at\":{}}}",
-        json_escape(&o.id),
-        json_escape(&o.intent_id),
-        json_escape(&o.tenant_id),
-        json_escape(&o.mode),
-        json_escape(&o.merchant_reference),
-        json_escape(&o.amount_minor),
-        json_escape(&o.currency),
-        json_escape(&o.status),
-        json_escape(&o.intent_status),
-        json_escape(&o.created_at),
-    )
-}
-
-fn serialize_attempt_json(a: &AttemptResponse) -> String {
-    format!(
-        "{{\"id\":{},\"intent_id\":{},\"operation_id\":{},\"mode\":{},\"status\":{},\"created_at\":{}}}",
-        json_escape(&a.id),
-        json_escape(&a.intent_id),
-        json_escape(&a.operation_id),
-        json_escape(&a.mode),
-        json_escape(&a.status),
-        json_escape(&a.created_at),
-    )
-}
-
-// Keep DbError referenced cleanly without dead-code warnings.
-#[allow(dead_code)]
-fn _assert_db_error_type(_: DbError) {}
 
 #[cfg(test)]
 mod tests {

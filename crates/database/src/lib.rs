@@ -1,26 +1,37 @@
 use core::fmt;
+use core::future::Future;
+use std::str::FromStr;
 use std::time::Duration;
 
-use contracts::{AttemptResponse, OrderResponse, PaymentRail};
-use domain::{Currency, IntentStatus, Money, TenantContext};
+use contracts::{
+    AttemptResponse, EventType, OrderResponse, PaymentRail, serialize_attempt_json,
+    serialize_order_json,
+};
+use domain::{
+    AttemptStatus, Currency, IntentStatus, JournalEntryInput, LedgerTxPort, Money,
+    NormalizedEvidence, PortError, TenantContext,
+};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::types::Uuid;
 use sqlx::{PgPool, Postgres, Row, Transaction};
-use std::str::FromStr;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DbError {
+    InvalidId(String),
     NotFound,
     IdempotencyConflict,
     OperationInProgress,
     DuplicateMerchantReference,
+    DuplicateEvidenceClaim,
     InvalidState(String),
+    Integration(String),
     Unexpected(String),
 }
 
 impl fmt::Display for DbError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidId(id) => write!(f, "invalid UUID identifier: {id}"),
             Self::NotFound => f.write_str("resource not found"),
             Self::IdempotencyConflict => {
                 f.write_str("idempotency key reused with different request payload")
@@ -31,7 +42,11 @@ impl fmt::Display for DbError {
             Self::DuplicateMerchantReference => {
                 f.write_str("merchant_reference already exists for this tenant and mode")
             }
+            Self::DuplicateEvidenceClaim => {
+                f.write_str("provider credit evidence has already been claimed")
+            }
             Self::InvalidState(msg) => write!(f, "invalid state transition: {msg}"),
+            Self::Integration(msg) => write!(f, "transactional integration error: {msg}"),
             Self::Unexpected(msg) => write!(f, "database error: {msg}"),
         }
     }
@@ -50,6 +65,9 @@ impl From<sqlx::Error> for DbError {
             }
             if constraint == "payment_attempts_one_active_per_intent_idx" {
                 return Self::OperationInProgress;
+            }
+            if constraint == "evidence_claims_provider_tx_unique" {
+                return Self::DuplicateEvidenceClaim;
             }
         }
         Self::Unexpected(err.to_string())
@@ -93,11 +111,34 @@ pub async fn begin_scoped_tx<'a>(
     Ok(tx)
 }
 
-#[derive(Debug, Clone)]
-pub struct IdempotentOutcome<T> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdempotentResult {
     pub replayed: bool,
-    pub body: T,
     pub raw_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeasedPaymentJob {
+    pub id: Uuid,
+    pub attempt_id: Uuid,
+    pub operation_id: Uuid,
+    pub job_kind: String,
+    pub attempt_count: i32,
+    pub max_attempts: i32,
+}
+
+/// Caller-owned outbox integration seam (implemented by Krishiv's webhook/outbox module).
+/// Implementations MUST NOT commit independently; they insert inside `tx`.
+pub trait OutboxEnqueuerPort<Tx>: Send + Sync {
+    fn enqueue_event<'a>(
+        &'a self,
+        tx: &'a mut Tx,
+        ctx: &'a TenantContext,
+        event_type: EventType,
+        aggregate_id: &'a str,
+        aggregate_version: i64,
+        payload_json: &'a str,
+    ) -> impl Future<Output = Result<(), PortError>> + Send + 'a;
 }
 
 #[derive(Clone)]
@@ -114,19 +155,15 @@ impl PaymentRepository {
         &self.pool
     }
 
-    /// Create an order + payment intent + initial transition atomically with idempotency.
-    pub async fn create_order<F>(
+    /// Create an order + payment intent + initial transitions atomically with idempotency.
+    pub async fn create_order(
         &self,
         ctx: &TenantContext,
         idempotency_key: &str,
         request_hash: &str,
         merchant_reference: &str,
         amount: Money,
-        serialize_response: F,
-    ) -> Result<IdempotentOutcome<OrderResponse>, DbError>
-    where
-        F: FnOnce(&OrderResponse) -> Result<String, DbError>,
-    {
+    ) -> Result<IdempotentResult, DbError> {
         let tenant_uuid = parse_uuid(&ctx.tenant_id().to_string())?;
         let mut tx = begin_scoped_tx(&self.pool, ctx).await?;
 
@@ -141,9 +178,8 @@ impl PaymentRepository {
         .await?
         {
             tx.commit().await?;
-            return Ok(IdempotentOutcome {
+            return Ok(IdempotentResult {
                 replayed: true,
-                body: placeholder_order(),
                 raw_json: existing_json,
             });
         }
@@ -186,7 +222,6 @@ impl PaymentRepository {
             None,
             "OPEN",
             1,
-            None,
             "order_created",
         )
         .await?;
@@ -199,7 +234,6 @@ impl PaymentRepository {
             None,
             "UNPAID",
             1,
-            None,
             "intent_created",
         )
         .await?;
@@ -216,7 +250,7 @@ impl PaymentRepository {
             intent_status: "UNPAID".to_owned(),
             created_at,
         };
-        let raw_json = serialize_response(&resp)?;
+        let raw_json = serialize_order_json(&resp);
 
         complete_idempotency(
             &mut tx,
@@ -232,16 +266,15 @@ impl PaymentRepository {
         .await?;
 
         tx.commit().await?;
-        Ok(IdempotentOutcome {
+        Ok(IdempotentResult {
             replayed: false,
-            body: resp,
             raw_json,
         })
     }
 
-    /// Persist a payment attempt and durable `operation_id` BEFORE external dispatch.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn prepare_attempt<F>(
+    /// Persist attempt, durable `operation_id`, immutable route snapshot, and `DISPATCH` job
+    /// BEFORE any external provider I/O.
+    pub async fn prepare_attempt(
         &self,
         ctx: &TenantContext,
         intent_id_str: &str,
@@ -249,11 +282,7 @@ impl PaymentRepository {
         request_hash: &str,
         rail: PaymentRail,
         provider_key: &str,
-        serialize_response: F,
-    ) -> Result<IdempotentOutcome<AttemptResponse>, DbError>
-    where
-        F: FnOnce(&AttemptResponse) -> Result<String, DbError>,
-    {
+    ) -> Result<IdempotentResult, DbError> {
         let tenant_uuid = parse_uuid(&ctx.tenant_id().to_string())?;
         let intent_uuid = parse_uuid(intent_id_str)?;
         let route = format!("POST:/v1/payments/{intent_uuid}/attempts");
@@ -270,14 +299,12 @@ impl PaymentRepository {
         .await?
         {
             tx.commit().await?;
-            return Ok(IdempotentOutcome {
+            return Ok(IdempotentResult {
                 replayed: true,
-                body: placeholder_attempt(),
                 raw_json: existing_json,
             });
         }
 
-        // Lock intent row to serialize concurrent attempt preparation.
         let intent_row = sqlx::query(
             "SELECT status, version
              FROM app.payment_intents
@@ -313,6 +340,32 @@ impl PaymentRepository {
         let operation_id: Uuid = attempt_row.try_get("operation_id")?;
         let created_at: String = attempt_row.try_get("created_at")?;
 
+        // Freeze immutable route snapshot for this attempt
+        sqlx::query(
+            "INSERT INTO app.attempt_route_snapshots
+             (attempt_id, tenant_id, mode, policy_version, selected_provider, candidate_providers, selection_reason)
+             VALUES ($1, $2, $3::app.environment_mode, 'v0-static-1', $4, $5, 'v0_single_eligible_provider')",
+        )
+        .bind(attempt_id)
+        .bind(tenant_uuid)
+        .bind(ctx.mode().as_str())
+        .bind(provider_key)
+        .bind(format!("[\"{provider_key}\"]"))
+        .execute(&mut *tx)
+        .await?;
+
+        // Enqueue durable DISPATCH job in the same transaction
+        sqlx::query(
+            "INSERT INTO app.payment_jobs (tenant_id, mode, attempt_id, operation_id, job_kind, status, max_attempts)
+             VALUES ($1, $2::app.environment_mode, $3, $4, 'DISPATCH', 'QUEUED', 5)",
+        )
+        .bind(tenant_uuid)
+        .bind(ctx.mode().as_str())
+        .bind(attempt_id)
+        .bind(operation_id)
+        .execute(&mut *tx)
+        .await?;
+
         sqlx::query(
             "UPDATE app.payment_intents
              SET status = 'PROCESSING', version = version + 1
@@ -332,7 +385,6 @@ impl PaymentRepository {
             Some(&current_status_str),
             "PROCESSING",
             current_version,
-            None,
             "attempt_prepared",
         )
         .await?;
@@ -345,7 +397,6 @@ impl PaymentRepository {
             None,
             "CREATED",
             1,
-            None,
             "operation_persisted_before_dispatch",
         )
         .await?;
@@ -358,7 +409,7 @@ impl PaymentRepository {
             status: "CREATED".to_owned(),
             created_at,
         };
-        let raw_json = serialize_response(&resp)?;
+        let raw_json = serialize_attempt_json(&resp);
 
         complete_idempotency(
             &mut tx,
@@ -374,11 +425,328 @@ impl PaymentRepository {
         .await?;
 
         tx.commit().await?;
-        Ok(IdempotentOutcome {
+        Ok(IdempotentResult {
             replayed: false,
-            body: resp,
             raw_json,
         })
+    }
+
+    /// Claim next queued or lease-expired job for `ctx` using `FOR UPDATE SKIP LOCKED`.
+    pub async fn claim_next_job(
+        &self,
+        ctx: &TenantContext,
+        worker_id: &str,
+        lease_seconds: i64,
+    ) -> Result<Option<LeasedPaymentJob>, DbError> {
+        let mut tx = begin_scoped_tx(&self.pool, ctx).await?;
+
+        let row = sqlx::query(
+            "SELECT id, attempt_id, operation_id, job_kind, attempt_count, max_attempts
+             FROM app.payment_jobs
+             WHERE (status = 'QUEUED' AND next_run_at <= now())
+                OR (status = 'LEASED' AND lease_expires_at < now())
+             ORDER BY next_run_at ASC, created_at ASC
+             LIMIT 1
+             FOR UPDATE SKIP LOCKED",
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let Some(row) = row else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+
+        let job_id: Uuid = row.try_get("id")?;
+        let attempt_count: i32 = row.try_get("attempt_count")?;
+        let next_count = attempt_count.saturating_add(1);
+
+        sqlx::query(
+            "UPDATE app.payment_jobs
+             SET status = 'LEASED',
+                 attempt_count = $1,
+                 lease_owner = $2,
+                 lease_expires_at = now() + ($3 * interval '1 second')
+             WHERE id = $4",
+        )
+        .bind(next_count)
+        .bind(worker_id)
+        .bind(lease_seconds)
+        .bind(job_id)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(Some(LeasedPaymentJob {
+            id: job_id,
+            attempt_id: row.try_get("attempt_id")?,
+            operation_id: row.try_get("operation_id")?,
+            job_kind: row.try_get("job_kind")?,
+            attempt_count: next_count,
+            max_attempts: row.try_get("max_attempts")?,
+        }))
+    }
+
+    pub async fn reschedule_or_dead_letter(
+        &self,
+        ctx: &TenantContext,
+        job_id: Uuid,
+        backoff_seconds: i64,
+        error_msg: &str,
+    ) -> Result<String, DbError> {
+        let mut tx = begin_scoped_tx(&self.pool, ctx).await?;
+        let row = sqlx::query(
+            "SELECT attempt_count, max_attempts FROM app.payment_jobs WHERE id = $1 FOR UPDATE",
+        )
+        .bind(job_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(DbError::NotFound)?;
+
+        let attempt_count: i32 = row.try_get("attempt_count")?;
+        let max_attempts: i32 = row.try_get("max_attempts")?;
+        let next_status = if attempt_count >= max_attempts {
+            "DEAD_LETTER"
+        } else {
+            "QUEUED"
+        };
+
+        sqlx::query(
+            "UPDATE app.payment_jobs
+             SET status = $1,
+                 lease_owner = NULL,
+                 lease_expires_at = NULL,
+                 last_error = $2,
+                 next_run_at = now() + ($3 * interval '1 second')
+             WHERE id = $4",
+        )
+        .bind(next_status)
+        .bind(error_msg)
+        .bind(backoff_seconds)
+        .bind(job_id)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(next_status.to_owned())
+    }
+
+    pub async fn complete_job(&self, ctx: &TenantContext, job_id: Uuid) -> Result<(), DbError> {
+        let mut tx = begin_scoped_tx(&self.pool, ctx).await?;
+        let res = sqlx::query(
+            "UPDATE app.payment_jobs
+             SET status = 'COMPLETED', lease_owner = NULL, lease_expires_at = NULL
+             WHERE id = $1",
+        )
+        .bind(job_id)
+        .execute(&mut *tx)
+        .await?;
+        if res.rows_affected() == 0 {
+            return Err(DbError::NotFound);
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Transition an attempt along guarded `AttemptStatus` edges (e.g. CREATED -> DISPATCHED -> UNKNOWN).
+    pub async fn transition_attempt_status(
+        &self,
+        ctx: &TenantContext,
+        attempt_id_str: &str,
+        next: AttemptStatus,
+        reason: &str,
+    ) -> Result<(), DbError> {
+        let tenant_uuid = parse_uuid(&ctx.tenant_id().to_string())?;
+        let attempt_uuid = parse_uuid(attempt_id_str)?;
+        let mut tx = begin_scoped_tx(&self.pool, ctx).await?;
+
+        let row = sqlx::query(
+            "SELECT status, version FROM app.payment_attempts WHERE id = $1 FOR UPDATE",
+        )
+        .bind(attempt_uuid)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(DbError::NotFound)?;
+
+        let current_str: String = row.try_get("status")?;
+        let current_version: i64 = row.try_get("version")?;
+        let current = parse_attempt_status(&current_str)?;
+        if !current.can_transition_to(next) {
+            return Err(DbError::InvalidState(format!(
+                "attempt {attempt_uuid} cannot transition from {current_str} to {}",
+                attempt_status_str(next)
+            )));
+        }
+
+        let next_str = attempt_status_str(next);
+        sqlx::query(
+            "UPDATE app.payment_attempts SET status = $1, version = version + 1 WHERE id = $2",
+        )
+        .bind(next_str)
+        .bind(attempt_uuid)
+        .execute(&mut *tx)
+        .await?;
+
+        record_transition(
+            &mut tx,
+            tenant_uuid,
+            ctx.mode().as_str(),
+            "attempt",
+            attempt_uuid,
+            Some(&current_str),
+            next_str,
+            current_version,
+            reason,
+        )
+        .await?;
+
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Atomic transaction boundary: evidence claim + attempt/intent PAID transition +
+    /// Chinche's `LedgerTxPort` + Krishiv's `OutboxEnqueuerPort` in ONE PostgreSQL transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn confirm_verified_payment_tx<L, O>(
+        &self,
+        ctx: &TenantContext,
+        intent_id_str: &str,
+        attempt_id_str: &str,
+        evidence: &NormalizedEvidence,
+        journal: JournalEntryInput,
+        outbox_payload_json: &str,
+        ledger: &mut L,
+        outbox: &O,
+    ) -> Result<(), DbError>
+    where
+        L: LedgerTxPort,
+        O: OutboxEnqueuerPort<Transaction<'static, Postgres>>,
+    {
+        let tenant_uuid = parse_uuid(&ctx.tenant_id().to_string())?;
+        let intent_uuid = parse_uuid(intent_id_str)?;
+        let attempt_uuid = parse_uuid(attempt_id_str)?;
+
+        // Convert to 'static tx lifetime via owned transaction on pool (scoped via set_config).
+        let mut tx: Transaction<'static, Postgres> = self.pool.begin().await?;
+        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+            .bind(ctx.tenant_id().to_string())
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SELECT set_config('app.mode', $1, true)")
+            .bind(ctx.mode().as_str())
+            .execute(&mut *tx)
+            .await?;
+
+        let intent_row =
+            sqlx::query("SELECT status, version FROM app.payment_intents WHERE id = $1 FOR UPDATE")
+                .bind(intent_uuid)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(DbError::NotFound)?;
+
+        let intent_status_str: String = intent_row.try_get("status")?;
+        let intent_version: i64 = intent_row.try_get("version")?;
+        let intent_status = parse_intent_status(&intent_status_str)?;
+        if !intent_status.can_transition_to(IntentStatus::Paid) {
+            return Err(DbError::InvalidState(format!(
+                "intent {intent_uuid} cannot transition from {intent_status_str} to PAID"
+            )));
+        }
+
+        let attempt_row = sqlx::query(
+            "SELECT status, version FROM app.payment_attempts WHERE id = $1 FOR UPDATE",
+        )
+        .bind(attempt_uuid)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(DbError::NotFound)?;
+
+        let attempt_status_str: String = attempt_row.try_get("status")?;
+        let attempt_version: i64 = attempt_row.try_get("version")?;
+        let attempt_status = parse_attempt_status(&attempt_status_str)?;
+        if !attempt_status.can_transition_to(AttemptStatus::Succeeded) {
+            return Err(DbError::InvalidState(format!(
+                "attempt {attempt_uuid} cannot transition from {attempt_status_str} to SUCCEEDED"
+            )));
+        }
+
+        let raw_sha_hex = to_hex_32(&evidence.raw_sha256);
+        sqlx::query(
+            "INSERT INTO app.evidence_claims
+             (tenant_id, mode, provider_key, provider_tx_id, attempt_id, intent_id, amount_minor, currency, raw_sha256)
+             VALUES ($1, $2::app.environment_mode, $3, $4, $5, $6, $7, $8, $9)",
+        )
+        .bind(tenant_uuid)
+        .bind(ctx.mode().as_str())
+        .bind(&evidence.namespace.provider)
+        .bind(&evidence.provider_credit_id)
+        .bind(attempt_uuid)
+        .bind(intent_uuid)
+        .bind(evidence.amount.amount_minor())
+        .bind(evidence.amount.currency().code())
+        .bind(raw_sha_hex)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "UPDATE app.payment_attempts SET status = 'SUCCEEDED', version = version + 1 WHERE id = $1",
+        )
+        .bind(attempt_uuid)
+        .execute(&mut *tx)
+        .await?;
+
+        let new_intent_version = intent_version + 1;
+        sqlx::query("UPDATE app.payment_intents SET status = 'PAID', version = $1 WHERE id = $2")
+            .bind(new_intent_version)
+            .bind(intent_uuid)
+            .execute(&mut *tx)
+            .await?;
+
+        record_transition(
+            &mut tx,
+            tenant_uuid,
+            ctx.mode().as_str(),
+            "attempt",
+            attempt_uuid,
+            Some(&attempt_status_str),
+            "SUCCEEDED",
+            attempt_version,
+            "verified_final_evidence",
+        )
+        .await?;
+        record_transition(
+            &mut tx,
+            tenant_uuid,
+            ctx.mode().as_str(),
+            "intent",
+            intent_uuid,
+            Some(&intent_status_str),
+            "PAID",
+            intent_version,
+            "verified_final_evidence",
+        )
+        .await?;
+
+        ledger
+            .post_journal(journal)
+            .await
+            .map_err(|e| DbError::Integration(e.to_string()))?;
+
+        let intent_id_str = intent_uuid.to_string();
+        outbox
+            .enqueue_event(
+                &mut tx,
+                ctx,
+                EventType::PaymentPaid,
+                &intent_id_str,
+                new_intent_version,
+                outbox_payload_json,
+            )
+            .await
+            .map_err(|e| DbError::Integration(e.to_string()))?;
+
+        tx.commit().await?;
+        Ok(())
     }
 
     pub async fn get_order(
@@ -496,7 +864,8 @@ async fn complete_idempotency(
          SET status = 'COMPLETED', resource_id = $1, operation_id = $2,
              response_status = $3, response_body = $4
          WHERE tenant_id = $5 AND mode = $6::app.environment_mode
-           AND operation_route = $7 AND idempotency_key = $8",
+           AND operation_route = $7 AND idempotency_key = $8
+           AND status = 'IN_PROGRESS'",
     )
     .bind(resource_id)
     .bind(operation_id)
@@ -521,14 +890,12 @@ async fn record_transition(
     from_state: Option<&str>,
     to_state: &str,
     expected_version: i64,
-    actor_id_str: Option<&str>,
     reason: &str,
 ) -> Result<(), DbError> {
-    let actor_uuid = actor_id_str.and_then(|s| Uuid::parse_str(s).ok());
     sqlx::query(
         "INSERT INTO app.payment_transitions
          (tenant_id, mode, entity_type, entity_id, from_state, to_state, expected_version, actor_type, actor_id, reason)
-         VALUES ($1, $2::app.environment_mode, $3, $4, $5, $6, $7, 'api', $8, $9)",
+         VALUES ($1, $2::app.environment_mode, $3, $4, $5, $6, $7, 'api', NULL, $8)",
     )
     .bind(tenant_uuid)
     .bind(mode)
@@ -537,7 +904,6 @@ async fn record_transition(
     .bind(from_state)
     .bind(to_state)
     .bind(expected_version)
-    .bind(actor_uuid)
     .bind(reason)
     .execute(&mut **tx)
     .await?;
@@ -569,7 +935,7 @@ fn map_order_row(row: &sqlx::postgres::PgRow) -> Result<OrderResponse, DbError> 
 }
 
 fn parse_uuid(s: &str) -> Result<Uuid, DbError> {
-    Uuid::parse_str(s).map_err(|_| DbError::NotFound)
+    Uuid::parse_str(s).map_err(|_| DbError::InvalidId(s.to_owned()))
 }
 
 fn parse_intent_status(s: &str) -> Result<IntentStatus, DbError> {
@@ -583,28 +949,34 @@ fn parse_intent_status(s: &str) -> Result<IntentStatus, DbError> {
     }
 }
 
-fn placeholder_order() -> OrderResponse {
-    OrderResponse {
-        id: String::new(),
-        intent_id: String::new(),
-        tenant_id: String::new(),
-        mode: String::new(),
-        merchant_reference: String::new(),
-        amount_minor: String::new(),
-        currency: String::new(),
-        status: String::new(),
-        intent_status: String::new(),
-        created_at: String::new(),
+fn parse_attempt_status(s: &str) -> Result<AttemptStatus, DbError> {
+    match s {
+        "CREATED" => Ok(AttemptStatus::Created),
+        "DISPATCHED" => Ok(AttemptStatus::Dispatched),
+        "PENDING" => Ok(AttemptStatus::Pending),
+        "UNKNOWN" => Ok(AttemptStatus::Unknown),
+        "FAILED" => Ok(AttemptStatus::Failed),
+        "SUCCEEDED" => Ok(AttemptStatus::Succeeded),
+        other => Err(DbError::InvalidState(other.to_owned())),
     }
 }
 
-fn placeholder_attempt() -> AttemptResponse {
-    AttemptResponse {
-        id: String::new(),
-        intent_id: String::new(),
-        operation_id: String::new(),
-        mode: String::new(),
-        status: String::new(),
-        created_at: String::new(),
+const fn attempt_status_str(s: AttemptStatus) -> &'static str {
+    match s {
+        AttemptStatus::Created => "CREATED",
+        AttemptStatus::Dispatched => "DISPATCHED",
+        AttemptStatus::Pending => "PENDING",
+        AttemptStatus::Unknown => "UNKNOWN",
+        AttemptStatus::Failed => "FAILED",
+        AttemptStatus::Succeeded => "SUCCEEDED",
     }
+}
+
+fn to_hex_32(bytes: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        use core::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }

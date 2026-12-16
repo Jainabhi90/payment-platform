@@ -200,8 +200,14 @@ select set_config('app.user_id',   'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', true)
 
 insert into f0_checks values
   (16, 'platform admin sees both tenants through the documented path',
-   app.is_platform_admin() = true and (select count(*) from app.tenants) = 2,
-   'tenants=' || (select count(*) from app.tenants));
+   app.is_platform_admin() = true and (
+     select count(*) from app.tenants
+     where id in ('11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222')
+   ) = 2,
+   'tenants=' || (
+     select count(*) from app.tenants
+     where id in ('11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222')
+   ));
 
 reset role;
 
