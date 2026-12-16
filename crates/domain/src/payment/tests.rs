@@ -1,7 +1,6 @@
 use super::*;
 use AttemptStatus as A;
 use IntentStatus as I;
-use NormalizedOutcome as N;
 use OrderStatus as O;
 
 const ATTEMPTS: [A; 6] = [
@@ -21,14 +20,17 @@ const INTENTS: [I; 5] = [
 ];
 const ORDERS: [O; 3] = [O::Open, O::Expired, O::Closed];
 
-fn inquiry(outcome: N) -> AttemptEvent<'static> {
-    AttemptEvent::Inquiry {
-        outcome,
-        is_final: true,
-        authenticated_and_matched: true,
-        definitive_no_credit: outcome == N::Failed,
+const NOW: u64 = 99;
+const DEADLINE: u64 = 100;
+
+fn window(status: O) -> OrderWindow {
+    OrderWindow {
+        status,
+        expires_at: DEADLINE,
     }
 }
+
+mod scenarios;
 
 fn expect_attempt(from: A, event: AttemptEvent<'_>, expected: Option<A>) {
     let result = transition_attempt(from, event);
@@ -66,39 +68,16 @@ fn attempt_transition_matrix() {
 }
 
 #[test]
-fn inquiry_matrix_requires_final_authenticated_matching_evidence() {
+fn verified_resolution_matrix() {
     for from in ATTEMPTS {
-        for (outcome, terminal) in [
-            (N::Pending, None),
-            (N::Unknown, None),
-            (N::Failed, Some(A::Failed)),
-            (N::Succeeded, Some(A::Succeeded)),
-        ] {
-            for is_final in [false, true] {
-                for authenticated_and_matched in [false, true] {
-                    for definitive_no_credit in [false, true] {
-                        let expected = if matches!(from, A::Pending | A::Unknown)
-                            && is_final
-                            && authenticated_and_matched
-                            && definitive_no_credit == (outcome == N::Failed)
-                        {
-                            terminal
-                        } else {
-                            None
-                        };
-                        expect_attempt(
-                            from,
-                            AttemptEvent::Inquiry {
-                                outcome,
-                                is_final,
-                                authenticated_and_matched,
-                                definitive_no_credit,
-                            },
-                            expected,
-                        );
-                    }
-                }
-            }
+        for to in ATTEMPTS {
+            let expected = matches!(from, A::Dispatched | A::Pending | A::Unknown)
+                && matches!(to, A::Succeeded | A::Failed);
+            assert_eq!(
+                resolve_verified_attempt(from, to).is_ok(),
+                expected,
+                "{from:?} {to:?}"
+            );
         }
     }
 }
@@ -117,7 +96,8 @@ fn dispatch_matrix_checks_collection_and_every_other_attempt() {
                     expect_attempt(
                         from,
                         AttemptEvent::Dispatch {
-                            order,
+                            order: window(order),
+                            now: NOW,
                             intent,
                             other_attempts,
                         },
@@ -144,14 +124,15 @@ fn start_and_retry_matrix_checks_every_prior_attempt() {
                     && ((intent == I::Unpaid && prior_attempts.is_empty())
                         || (intent == I::Failed && retired));
                 assert_eq!(
-                    can_start_attempt(order, intent, prior_attempts),
+                    can_start_attempt(window(order), NOW, intent, prior_attempts),
                     expected,
                     "{order:?} {intent:?} {prior_attempts:?}"
                 );
                 let result = transition_intent(
                     intent,
                     IntentEvent::StartAttempt {
-                        order,
+                        order: window(order),
+                        now: NOW,
                         prior_attempts,
                     },
                 );
@@ -174,14 +155,15 @@ fn start_and_retry_matrix_checks_every_prior_attempt() {
 
 #[test]
 fn intent_event_matrix() {
-    let paid = transition_attempt(A::Unknown, inquiry(N::Succeeded)).unwrap();
-    let failed = transition_attempt(A::Pending, inquiry(N::Failed)).unwrap();
+    let paid = resolve_verified_attempt(A::Unknown, A::Succeeded).unwrap();
+    let failed = resolve_verified_attempt(A::Pending, A::Failed).unwrap();
     let pending = transition_attempt(A::Dispatched, AttemptEvent::ProviderPending).unwrap();
     let unknown = transition_attempt(A::Dispatched, AttemptEvent::OutcomeUnknown).unwrap();
     let dispatched = transition_attempt(
         A::Created,
         AttemptEvent::Dispatch {
-            order: O::Open,
+            order: window(O::Open),
+            now: NOW,
             intent: I::Processing,
             other_attempts: &[],
         },
@@ -227,14 +209,15 @@ fn intent_event_matrix() {
 
 #[test]
 fn order_event_matrix() {
-    let credit = transition_attempt(A::Pending, inquiry(N::Succeeded)).unwrap();
-    let failure = transition_attempt(A::Pending, inquiry(N::Failed)).unwrap();
+    let credit = resolve_verified_attempt(A::Pending, A::Succeeded).unwrap();
+    let failure = resolve_verified_attempt(A::Pending, A::Failed).unwrap();
     let pending = transition_attempt(A::Dispatched, AttemptEvent::ProviderPending).unwrap();
     let unknown = transition_attempt(A::Dispatched, AttemptEvent::OutcomeUnknown).unwrap();
     let dispatched = transition_attempt(
         A::Created,
         AttemptEvent::Dispatch {
-            order: O::Open,
+            order: window(O::Open),
+            now: NOW,
             intent: I::Processing,
             other_attempts: &[],
         },
@@ -242,7 +225,7 @@ fn order_event_matrix() {
     .unwrap();
 
     for from in ORDERS {
-        let expired = transition_order(from, OrderEvent::Expire);
+        let expired = transition_order(window(from), DEADLINE, OrderEvent::Expire);
         if from == O::Open {
             assert_eq!(
                 expired,
@@ -260,7 +243,7 @@ fn order_event_matrix() {
                     attempt,
                     fulfill_late,
                 };
-                let result = transition_order(from, event);
+                let result = transition_order(window(from), NOW, event);
                 match (from, attempt.next(), fulfill_late) {
                     (O::Open, A::Succeeded, _) => {
                         assert_eq!(
@@ -300,15 +283,17 @@ fn order_event_matrix() {
 fn unknown_blocks_fallback_until_inquiry_proves_no_credit() {
     let unknown = transition_attempt(A::Dispatched, AttemptEvent::OutcomeUnknown).unwrap();
     assert!(!can_start_attempt(
-        O::Open,
+        window(O::Open),
+        NOW,
         I::Failed,
         &[A::Failed, unknown.next()]
     ));
 
-    let failure = transition_attempt(unknown.next(), inquiry(N::Failed)).unwrap();
+    let failure = resolve_verified_attempt(unknown.next(), A::Failed).unwrap();
     let intent = transition_intent(I::Processing, IntentEvent::AttemptResolved(failure)).unwrap();
     assert!(can_start_attempt(
-        O::Open,
+        window(O::Open),
+        NOW,
         intent,
         &[A::Failed, failure.next()]
     ));
@@ -317,12 +302,13 @@ fn unknown_blocks_fallback_until_inquiry_proves_no_credit() {
 #[test]
 fn unknown_credit_after_expiry_can_be_paid_without_fulfilling() {
     let unknown = transition_attempt(A::Dispatched, AttemptEvent::OutcomeUnknown).unwrap();
-    let order = transition_order(O::Open, OrderEvent::Expire).unwrap();
-    let credit = transition_attempt(unknown.next(), inquiry(N::Succeeded)).unwrap();
+    let order = transition_order(window(O::Open), DEADLINE, OrderEvent::Expire).unwrap();
+    let credit = resolve_verified_attempt(unknown.next(), A::Succeeded).unwrap();
 
     let paid = transition_intent(I::Processing, IntentEvent::AttemptResolved(credit)).unwrap();
     let order = transition_order(
-        order.next,
+        window(order.next),
+        DEADLINE,
         OrderEvent::CreditConfirmed {
             attempt: credit,
             fulfill_late: false,
@@ -338,8 +324,13 @@ fn unknown_credit_after_expiry_can_be_paid_without_fulfilling() {
             late_credit: true
         }
     );
-    assert!(!can_start_attempt(order.next, paid, &[credit.next()]));
-    assert!(transition_attempt(credit.next(), inquiry(N::Failed)).is_err());
+    assert!(!can_start_attempt(
+        window(order.next),
+        DEADLINE,
+        paid,
+        &[credit.next()]
+    ));
+    assert!(resolve_verified_attempt(credit.next(), A::Failed).is_err());
 }
 
 #[test]
@@ -351,5 +342,23 @@ fn illegal_transition_reports_the_dimension_and_states() {
             from: "UNKNOWN",
             to: "FAILED"
         }),
+    );
+}
+
+#[test]
+fn time_guard_blocks_expiry_before_deadline_and_dispatch_at_deadline() {
+    let order = window(O::Open);
+    assert!(transition_order(order, NOW, OrderEvent::Expire).is_err());
+    assert!(can_start_attempt(order, NOW, I::Unpaid, &[]));
+    assert!(!can_start_attempt(order, DEADLINE, I::Unpaid, &[]));
+    expect_attempt(
+        A::Created,
+        AttemptEvent::Dispatch {
+            order,
+            now: DEADLINE,
+            intent: I::Processing,
+            other_attempts: &[],
+        },
+        None,
     );
 }
