@@ -116,12 +116,32 @@ jobs:
             GRANT USAGE ON SCHEMA public TO fakebank_app;
           SQL
 
-      - name: Run F0 migration, RLS, and separation checks
+      - name: Apply canonical gateway and fake-bank migrations
+        env:
+          PGPASSWORD_GW: ci_gateway_admin_pw
+          PGPASSWORD_FB: ci_fb_mig_pw
+        run: |
+          for f in migrations/gateway/000*.sql; do
+            echo "Applying $f"
+            PGPASSWORD="$PGPASSWORD_GW" psql -h 127.0.0.1 -p 15432 -U gateway_admin -d gateway_sandbox -v ON_ERROR_STOP=1 -f "$f"
+          done
+          for f in migrations/fake-bank/*.sql; do
+            echo "Applying $f"
+            PGPASSWORD="$PGPASSWORD_FB" psql -h 127.0.0.1 -p 15433 -U fakebank_migrator -d fake_bank_sandbox -v ON_ERROR_STOP=1 -f "$f"
+          done
+
+      - name: Run 22-check F0 verification suite (tests/f0_verification.sql)
+        env:
+          PGPASSWORD_GW: ci_gateway_admin_pw
+        run: |
+          OUT=$(PGPASSWORD="$PGPASSWORD_GW" psql -h 127.0.0.1 -p 15432 -U gateway_admin -d gateway_sandbox -v ON_ERROR_STOP=1 -f tests/f0_verification.sql)
+          echo "$OUT"
+          echo "$OUT" | grep -q "22 |     22 |      0"
+
+      - name: Run runtime, composite-FK, pool-safety, and separation checks
         env:
           DATABASE_URL: postgres://gateway_app:ci_gw_app_pw@127.0.0.1:15432/gateway_sandbox
-          MIGRATION_DATABASE_URL: postgres://gateway_migrator:ci_gw_mig_pw@127.0.0.1:15432/gateway_sandbox
           FAKE_BANK_DATABASE_URL: postgres://fakebank_app:ci_fb_app_pw@127.0.0.1:15433/fake_bank_sandbox
-          FAKE_BANK_MIGRATION_DATABASE_URL: postgres://fakebank_migrator:ci_fb_mig_pw@127.0.0.1:15433/fake_bank_sandbox
         run: bash scripts/verify-f0-db.sh
 
   # Pending post-F0 jobs (not enabled until actual packages/infra exist):

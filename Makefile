@@ -33,8 +33,10 @@ docker-logs:
 
 db-migrate:
 	@bash -c 'set -euo pipefail; set -a; source .env; set +a; \
-		for f in migrations/gateway/*.sql; do psql "$$MIGRATION_DATABASE_URL" -v ON_ERROR_STOP=1 -f "$$f"; done; \
+		for f in migrations/gateway/000*.sql; do docker exec -i payment-platform-local-gateway-db-1 psql -U gateway_admin -d gateway_sandbox -v ON_ERROR_STOP=1 < "$$f"; done; \
 		for f in migrations/fake-bank/*.sql; do psql "$$FAKE_BANK_MIGRATION_DATABASE_URL" -v ON_ERROR_STOP=1 -f "$$f"; done'
 
 db-verify:
-	@bash scripts/verify-f0-db.sh
+	@bash -c 'set -euo pipefail; \
+		docker exec -i payment-platform-local-gateway-db-1 psql -U gateway_admin -d gateway_sandbox -v ON_ERROR_STOP=1 < tests/f0_verification.sql | tail -n 10; \
+		bash scripts/verify-f0-db.sh'

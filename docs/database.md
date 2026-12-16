@@ -18,11 +18,11 @@
 
 - **Prohibited:** Never use Supabase `service_role` or PostgreSQL superuser credentials for normal application traffic.
 
-## 3. Multi-Tenancy & Row-Level Security (`DB-01`, `AUTH-01`)
+## 3. Multi-Tenancy, Private `app` Schema & RLS (`DB-01`, `AUTH-01`)
 
-- Every tenant-scoped table includes `tenant_id` and `mode` (`test` | `live`).
-- Enforce composite foreign keys `(tenant_id, mode, ...)` so cross-tenant or cross-mode joins are structurally impossible.
-- Enable PostgreSQL **Row-Level Security (RLS)** on all tenant-scoped tables, bound to transaction-scoped settings (`SET LOCAL app.tenant_id = ...`, `SET LOCAL app.mode = ...`).
+- All gateway application tables live in the private **`app`** schema (revoked from `PUBLIC`, `anon`, `authenticated`, `service_role`), owned by `app_owner`.
+- **Canonical F0 Tables (`migrations/gateway/0001`–`0006`):** `app.tenants` (`id uuid PK`, `mode app.environment_mode`, `UNIQUE (id, mode)`), `app.users`, `app.roles`, `app.memberships`, `app.api_credentials` (with composite FK `(tenant_id, mode) -> app.tenants(id, mode)` and column-level `SELECT` excluding `secret_hash` from `app_runtime`), `app.platform_admins`, and `app.audit_events` (append-only with `BEFORE UPDATE/DELETE/TRUNCATE` triggers raising `42501`).
+- Enable PostgreSQL **Row-Level Security (RLS)** on all `app.*` tables, bound to transaction-scoped settings (`select set_config('app.tenant_id', $1, true)`, `select set_config('app.user_id', $1, true)`).
 - Background workers must set and reset transaction-scoped tenant context for every leased job.
 
 ## 4. Migration Policy
