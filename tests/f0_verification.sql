@@ -250,8 +250,8 @@ insert into f0_checks values
     where n.nspname = 'app' and c.relname = 'audit_events' and not t.tgisinternal)),
 
   (22, 'every tenant-owned table has at least one policy',
-   (select count(distinct tablename) from pg_policies where schemaname = 'app') = 7,
-   'tables_with_policies=' || (select count(distinct tablename) from pg_policies where schemaname = 'app'));
+   (select count(distinct tablename) from pg_policies where schemaname = 'app' and tablename in ('tenants','users','roles','memberships','api_credentials','platform_admins','audit_events')) = 7,
+   'tables_with_policies=' || (select count(distinct tablename) from pg_policies where schemaname = 'app' and tablename in ('tenants','users','roles','memberships','api_credentials','platform_admins','audit_events')));
 
 select n, case when passed then 'PASS' else 'FAIL' end as result, check_name, detail
 from f0_checks

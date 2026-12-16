@@ -7,10 +7,12 @@ use contracts::{
     AttemptResponse, CreateAttemptRequest, CreateOrderRequest, ErrorCode, ErrorEnvelope, EventType,
     OrderResponse, PaymentRail,
 };
-use database::{OutboxEnqueuerPort, PaymentRepository, begin_scoped_tx, connect_runtime_pool};
+use database::{
+    OutboxEnqueuerPort, PaymentRepository, SqlxLedgerTxPort, begin_scoped_tx, connect_runtime_pool,
+};
 use domain::{
-    Currency, EnvironmentMode, EvidenceId, EvidenceNamespace, JournalEntryInput, LedgerTxPort,
-    Money, NormalizedEvidence, NormalizedOutcome, PortError, TenantContext, TenantId,
+    Currency, EnvironmentMode, EvidenceId, EvidenceNamespace, JournalEntryInput, Money,
+    NormalizedEvidence, NormalizedOutcome, PortError, TenantContext, TenantId,
 };
 use sqlx::types::Uuid;
 use sqlx::{Postgres, Transaction};
@@ -35,9 +37,10 @@ struct MockLedgerTx {
     calls: AtomicUsize,
 }
 
-impl LedgerTxPort for MockLedgerTx {
-    async fn post_journal(
-        &mut self,
+impl SqlxLedgerTxPort for MockLedgerTx {
+    async fn post_journal_in_tx<'a>(
+        &'a self,
+        _tx: &'a mut Transaction<'static, Postgres>,
         _entry: JournalEntryInput,
     ) -> Result<domain::JournalId, PortError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
@@ -318,9 +321,14 @@ async fn payment_api_enforces_idempotency_concurrency_recovery_and_isolation() {
         .expect("expired lease recovered");
     assert_eq!(recovered.id, job.id);
     assert_eq!(recovered.attempt_count, 2);
-    repo.complete_job(&tenant_a, recovered.id)
-        .await
-        .expect("complete job");
+    repo.complete_job(
+        &tenant_a,
+        recovered.id,
+        &recovered.lease_owner,
+        recovered.lease_token,
+    )
+    .await
+    .expect("complete job");
 
     repo.transition_attempt_status(
         &tenant_a,
@@ -357,7 +365,7 @@ async fn payment_api_enforces_idempotency_concurrency_recovery_and_isolation() {
         provider_timestamp_rfc3339: Some("2026-12-17T00:00:00Z".to_owned()),
     };
 
-    let mut ledger = MockLedgerTx {
+    let ledger = MockLedgerTx {
         calls: AtomicUsize::new(0),
     };
     let outbox = MockOutboxEnqueuer {
@@ -386,7 +394,7 @@ async fn payment_api_enforces_idempotency_concurrency_recovery_and_isolation() {
             &evidence,
             journal.clone(),
             "{}",
-            &mut ledger,
+            &ledger,
             &outbox,
         )
         .await
@@ -407,7 +415,7 @@ async fn payment_api_enforces_idempotency_concurrency_recovery_and_isolation() {
         &evidence,
         journal,
         "{}",
-        &mut ledger,
+        &ledger,
         &outbox,
     )
     .await

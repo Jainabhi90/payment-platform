@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "apps/api",
+    "apps/worker",
     "crates/application",
     "crates/contracts",
     "crates/database",
@@ -21,6 +22,6 @@ database = { path = "crates/database" }
 domain = { path = "crates/domain" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "migrate"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal"] }
 tracing = "0.1"

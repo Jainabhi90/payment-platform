@@ -8,8 +8,8 @@ use contracts::{
     serialize_order_json,
 };
 use domain::{
-    AttemptStatus, Currency, IntentStatus, JournalEntryInput, LedgerTxPort, Money,
-    NormalizedEvidence, PortError, TenantContext,
+    AttemptStatus, Currency, IntentStatus, JournalEntryInput, JournalId, Money, NormalizedEvidence,
+    NormalizedOutcome, PortError, TenantContext,
 };
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::types::Uuid;
@@ -23,6 +23,8 @@ pub enum DbError {
     OperationInProgress,
     DuplicateMerchantReference,
     DuplicateEvidenceClaim,
+    StaleLease,
+    InvalidEvidence(String),
     InvalidState(String),
     Integration(String),
     Unexpected(String),
@@ -45,6 +47,8 @@ impl fmt::Display for DbError {
             Self::DuplicateEvidenceClaim => {
                 f.write_str("provider credit evidence has already been claimed")
             }
+            Self::StaleLease => f.write_str("worker lease is stale or no longer owned"),
+            Self::InvalidEvidence(msg) => write!(f, "invalid payment evidence: {msg}"),
             Self::InvalidState(msg) => write!(f, "invalid state transition: {msg}"),
             Self::Integration(msg) => write!(f, "transactional integration error: {msg}"),
             Self::Unexpected(msg) => write!(f, "database error: {msg}"),
@@ -63,7 +67,9 @@ impl From<sqlx::Error> for DbError {
             if constraint == "orders_tenant_mode_ref_unique" {
                 return Self::DuplicateMerchantReference;
             }
-            if constraint == "payment_attempts_one_active_per_intent_idx" {
+            if constraint == "payment_attempts_one_active_per_intent_idx"
+                || constraint == "payment_jobs_unique_active_idx"
+            {
                 return Self::OperationInProgress;
             }
             if constraint == "evidence_claims_provider_tx_unique" {
@@ -125,10 +131,32 @@ pub struct LeasedPaymentJob {
     pub job_kind: String,
     pub attempt_count: i32,
     pub max_attempts: i32,
+    pub lease_token: i64,
+    pub lease_owner: String,
 }
 
-/// Caller-owned outbox integration seam (implemented by Krishiv's webhook/outbox module).
-/// Implementations MUST NOT commit independently; they insert inside `tx`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttemptExecutionSnapshot {
+    pub order_id: Uuid,
+    pub intent_id: Uuid,
+    pub attempt_id: Uuid,
+    pub operation_id: Uuid,
+    pub provider_key: String,
+    pub amount_minor: i64,
+    pub currency: String,
+    pub attempt_status: AttemptStatus,
+}
+
+/// Caller-owned SQLx ledger port (Chinche's `C-002` implementation shares `&mut tx`).
+pub trait SqlxLedgerTxPort: Send + Sync {
+    fn post_journal_in_tx<'a>(
+        &'a self,
+        tx: &'a mut Transaction<'static, Postgres>,
+        entry: JournalEntryInput,
+    ) -> impl Future<Output = Result<JournalId, PortError>> + Send + 'a;
+}
+
+/// Caller-owned outbox integration seam (Krishiv's `K-004` implementation shares `&mut tx`).
 pub trait OutboxEnqueuerPort<Tx>: Send + Sync {
     fn enqueue_event<'a>(
         &'a self,
@@ -305,16 +333,12 @@ impl PaymentRepository {
             });
         }
 
-        let intent_row = sqlx::query(
-            "SELECT status, version
-             FROM app.payment_intents
-             WHERE id = $1
-             FOR UPDATE",
-        )
-        .bind(intent_uuid)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(DbError::NotFound)?;
+        let intent_row =
+            sqlx::query("SELECT status, version FROM app.payment_intents WHERE id = $1 FOR UPDATE")
+                .bind(intent_uuid)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(DbError::NotFound)?;
 
         let current_status_str: String = intent_row.try_get("status")?;
         let current_version: i64 = intent_row.try_get("version")?;
@@ -340,7 +364,6 @@ impl PaymentRepository {
         let operation_id: Uuid = attempt_row.try_get("operation_id")?;
         let created_at: String = attempt_row.try_get("created_at")?;
 
-        // Freeze immutable route snapshot for this attempt
         sqlx::query(
             "INSERT INTO app.attempt_route_snapshots
              (attempt_id, tenant_id, mode, policy_version, selected_provider, candidate_providers, selection_reason)
@@ -354,7 +377,6 @@ impl PaymentRepository {
         .execute(&mut *tx)
         .await?;
 
-        // Enqueue durable DISPATCH job in the same transaction
         sqlx::query(
             "INSERT INTO app.payment_jobs (tenant_id, mode, attempt_id, operation_id, job_kind, status, max_attempts)
              VALUES ($1, $2::app.environment_mode, $3, $4, 'DISPATCH', 'QUEUED', 5)",
@@ -431,7 +453,40 @@ impl PaymentRepository {
         })
     }
 
-    /// Claim next queued or lease-expired job for `ctx` using `FOR UPDATE SKIP LOCKED`.
+    pub async fn get_attempt_snapshot(
+        &self,
+        ctx: &TenantContext,
+        attempt_id: Uuid,
+    ) -> Result<AttemptExecutionSnapshot, DbError> {
+        let mut tx = begin_scoped_tx(&self.pool, ctx).await?;
+        let row = sqlx::query(
+            "SELECT i.order_id, a.intent_id, a.id AS attempt_id, a.operation_id,
+                    a.provider_key, i.amount_minor, i.currency::text AS currency, a.status
+             FROM app.payment_attempts a
+             JOIN app.payment_intents i
+               ON i.id = a.intent_id AND i.tenant_id = a.tenant_id AND i.mode = a.mode
+             WHERE a.id = $1",
+        )
+        .bind(attempt_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(DbError::NotFound)?;
+
+        tx.commit().await?;
+        let status_str: String = row.try_get("status")?;
+        Ok(AttemptExecutionSnapshot {
+            order_id: row.try_get("order_id")?,
+            intent_id: row.try_get("intent_id")?,
+            attempt_id: row.try_get("attempt_id")?,
+            operation_id: row.try_get("operation_id")?,
+            provider_key: row.try_get("provider_key")?,
+            amount_minor: row.try_get("amount_minor")?,
+            currency: row.try_get::<String, _>("currency")?.trim().to_owned(),
+            attempt_status: parse_attempt_status(&status_str)?,
+        })
+    }
+
+    /// Claim next queued or lease-expired job using `FOR UPDATE SKIP LOCKED` and fencing tokens.
     pub async fn claim_next_job(
         &self,
         ctx: &TenantContext,
@@ -441,7 +496,7 @@ impl PaymentRepository {
         let mut tx = begin_scoped_tx(&self.pool, ctx).await?;
 
         let row = sqlx::query(
-            "SELECT id, attempt_id, operation_id, job_kind, attempt_count, max_attempts
+            "SELECT id, attempt_id, operation_id, job_kind, attempt_count, max_attempts, lease_token
              FROM app.payment_jobs
              WHERE (status = 'QUEUED' AND next_run_at <= now())
                 OR (status = 'LEASED' AND lease_expires_at < now())
@@ -459,18 +514,22 @@ impl PaymentRepository {
 
         let job_id: Uuid = row.try_get("id")?;
         let attempt_count: i32 = row.try_get("attempt_count")?;
+        let lease_token: i64 = row.try_get("lease_token")?;
         let next_count = attempt_count.saturating_add(1);
+        let next_token = lease_token.saturating_add(1);
 
         sqlx::query(
             "UPDATE app.payment_jobs
              SET status = 'LEASED',
                  attempt_count = $1,
                  lease_owner = $2,
-                 lease_expires_at = now() + ($3 * interval '1 second')
-             WHERE id = $4",
+                 lease_token = $3,
+                 lease_expires_at = now() + ($4 * interval '1 second')
+             WHERE id = $5",
         )
         .bind(next_count)
         .bind(worker_id)
+        .bind(next_token)
         .bind(lease_seconds)
         .bind(job_id)
         .execute(&mut *tx)
@@ -484,24 +543,34 @@ impl PaymentRepository {
             job_kind: row.try_get("job_kind")?,
             attempt_count: next_count,
             max_attempts: row.try_get("max_attempts")?,
+            lease_token: next_token,
+            lease_owner: worker_id.to_owned(),
         }))
     }
 
+    /// Reschedule or dead-letter a job, strictly fenced by `(lease_owner, lease_token)`.
     pub async fn reschedule_or_dead_letter(
         &self,
         ctx: &TenantContext,
         job_id: Uuid,
+        lease_owner: &str,
+        lease_token: i64,
         backoff_seconds: i64,
         error_msg: &str,
     ) -> Result<String, DbError> {
         let mut tx = begin_scoped_tx(&self.pool, ctx).await?;
         let row = sqlx::query(
-            "SELECT attempt_count, max_attempts FROM app.payment_jobs WHERE id = $1 FOR UPDATE",
+            "SELECT attempt_count, max_attempts
+             FROM app.payment_jobs
+             WHERE id = $1 AND status = 'LEASED' AND lease_owner = $2 AND lease_token = $3
+             FOR UPDATE",
         )
         .bind(job_id)
+        .bind(lease_owner)
+        .bind(lease_token)
         .fetch_optional(&mut *tx)
         .await?
-        .ok_or(DbError::NotFound)?;
+        .ok_or(DbError::StaleLease)?;
 
         let attempt_count: i32 = row.try_get("attempt_count")?;
         let max_attempts: i32 = row.try_get("max_attempts")?;
@@ -518,12 +587,13 @@ impl PaymentRepository {
                  lease_expires_at = NULL,
                  last_error = $2,
                  next_run_at = now() + ($3 * interval '1 second')
-             WHERE id = $4",
+             WHERE id = $4 AND lease_token = $5",
         )
         .bind(next_status)
         .bind(error_msg)
         .bind(backoff_seconds)
         .bind(job_id)
+        .bind(lease_token)
         .execute(&mut *tx)
         .await?;
 
@@ -531,24 +601,120 @@ impl PaymentRepository {
         Ok(next_status.to_owned())
     }
 
-    pub async fn complete_job(&self, ctx: &TenantContext, job_id: Uuid) -> Result<(), DbError> {
+    /// Complete a leased job, rejecting stale workers with `DbError::StaleLease`.
+    pub async fn complete_job(
+        &self,
+        ctx: &TenantContext,
+        job_id: Uuid,
+        lease_owner: &str,
+        lease_token: i64,
+    ) -> Result<(), DbError> {
         let mut tx = begin_scoped_tx(&self.pool, ctx).await?;
         let res = sqlx::query(
             "UPDATE app.payment_jobs
              SET status = 'COMPLETED', lease_owner = NULL, lease_expires_at = NULL
-             WHERE id = $1",
+             WHERE id = $1 AND status = 'LEASED' AND lease_owner = $2 AND lease_token = $3",
         )
         .bind(job_id)
+        .bind(lease_owner)
+        .bind(lease_token)
         .execute(&mut *tx)
         .await?;
         if res.rows_affected() == 0 {
-            return Err(DbError::NotFound);
+            return Err(DbError::StaleLease);
         }
         tx.commit().await?;
         Ok(())
     }
 
-    /// Transition an attempt along guarded `AttemptStatus` edges (e.g. CREATED -> DISPATCHED -> UNKNOWN).
+    /// Safe `UNKNOWN` recovery: transitions attempt -> `UNKNOWN`, completes `DISPATCH` job,
+    /// and enqueues an `INQUIRE` job for the SAME `attempt_id` and `operation_id` (never redispatches).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn transition_to_unknown_and_enqueue_inquiry(
+        &self,
+        ctx: &TenantContext,
+        attempt_id: Uuid,
+        dispatch_job_id: Uuid,
+        lease_owner: &str,
+        lease_token: i64,
+        inquiry_delay_secs: i64,
+        reason: &str,
+    ) -> Result<(), DbError> {
+        let tenant_uuid = parse_uuid(&ctx.tenant_id().to_string())?;
+        let mut tx = begin_scoped_tx(&self.pool, ctx).await?;
+
+        let job_done = sqlx::query(
+            "UPDATE app.payment_jobs
+             SET status = 'COMPLETED', lease_owner = NULL, lease_expires_at = NULL
+             WHERE id = $1 AND attempt_id = $2 AND status = 'LEASED'
+               AND lease_owner = $3 AND lease_token = $4",
+        )
+        .bind(dispatch_job_id)
+        .bind(attempt_id)
+        .bind(lease_owner)
+        .bind(lease_token)
+        .execute(&mut *tx)
+        .await?;
+        if job_done.rows_affected() == 0 {
+            return Err(DbError::StaleLease);
+        }
+
+        let att_row = sqlx::query(
+            "SELECT status, version, operation_id FROM app.payment_attempts WHERE id = $1 FOR UPDATE",
+        )
+        .bind(attempt_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(DbError::NotFound)?;
+
+        let current_str: String = att_row.try_get("status")?;
+        let current_version: i64 = att_row.try_get("version")?;
+        let operation_id: Uuid = att_row.try_get("operation_id")?;
+        let current = parse_attempt_status(&current_str)?;
+        if !current.can_transition_to(AttemptStatus::Unknown) {
+            return Err(DbError::InvalidState(format!(
+                "attempt {attempt_id} cannot transition from {current_str} to UNKNOWN"
+            )));
+        }
+
+        sqlx::query(
+            "UPDATE app.payment_attempts SET status = 'UNKNOWN', version = version + 1 WHERE id = $1",
+        )
+        .bind(attempt_id)
+        .execute(&mut *tx)
+        .await?;
+
+        record_transition(
+            &mut tx,
+            tenant_uuid,
+            ctx.mode().as_str(),
+            "attempt",
+            attempt_id,
+            Some(&current_str),
+            "UNKNOWN",
+            current_version,
+            reason,
+        )
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO app.payment_jobs
+             (tenant_id, mode, attempt_id, operation_id, job_kind, status, max_attempts, next_run_at)
+             VALUES ($1, $2::app.environment_mode, $3, $4, 'INQUIRE', 'QUEUED', 5, now() + ($5 * interval '1 second'))
+             ON CONFLICT (attempt_id, job_kind) WHERE status IN ('QUEUED', 'LEASED') DO NOTHING",
+        )
+        .bind(tenant_uuid)
+        .bind(ctx.mode().as_str())
+        .bind(attempt_id)
+        .bind(operation_id)
+        .bind(inquiry_delay_secs)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn transition_attempt_status(
         &self,
         ctx: &TenantContext,
@@ -604,8 +770,8 @@ impl PaymentRepository {
         Ok(())
     }
 
-    /// Atomic transaction boundary: evidence claim + attempt/intent PAID transition +
-    /// Chinche's `LedgerTxPort` + Krishiv's `OutboxEnqueuerPort` in ONE PostgreSQL transaction.
+    /// Hardened atomic confirmation: validates final Succeeded evidence, exact amount/currency/provider/mode,
+    /// claims credit once, transitions attempt/intent, and passes the SAME `Transaction` to ledger & outbox.
     #[allow(clippy::too_many_arguments)]
     pub async fn confirm_verified_payment_tx<L, O>(
         &self,
@@ -615,18 +781,28 @@ impl PaymentRepository {
         evidence: &NormalizedEvidence,
         journal: JournalEntryInput,
         outbox_payload_json: &str,
-        ledger: &mut L,
+        ledger: &L,
         outbox: &O,
     ) -> Result<(), DbError>
     where
-        L: LedgerTxPort,
+        L: SqlxLedgerTxPort,
         O: OutboxEnqueuerPort<Transaction<'static, Postgres>>,
     {
+        if !evidence.is_final || evidence.outcome != NormalizedOutcome::Succeeded {
+            return Err(DbError::InvalidEvidence(
+                "only final SUCCEEDED evidence can confirm payment".to_owned(),
+            ));
+        }
+        if evidence.namespace.mode != ctx.mode() {
+            return Err(DbError::InvalidEvidence(
+                "evidence environment mode does not match tenant context".to_owned(),
+            ));
+        }
+
         let tenant_uuid = parse_uuid(&ctx.tenant_id().to_string())?;
         let intent_uuid = parse_uuid(intent_id_str)?;
         let attempt_uuid = parse_uuid(attempt_id_str)?;
 
-        // Convert to 'static tx lifetime via owned transaction on pool (scoped via set_config).
         let mut tx: Transaction<'static, Postgres> = self.pool.begin().await?;
         sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
             .bind(ctx.tenant_id().to_string())
@@ -637,15 +813,28 @@ impl PaymentRepository {
             .execute(&mut *tx)
             .await?;
 
-        let intent_row =
-            sqlx::query("SELECT status, version FROM app.payment_intents WHERE id = $1 FOR UPDATE")
-                .bind(intent_uuid)
-                .fetch_optional(&mut *tx)
-                .await?
-                .ok_or(DbError::NotFound)?;
+        let intent_row = sqlx::query(
+            "SELECT status, version, amount_minor, currency::text AS currency
+             FROM app.payment_intents WHERE id = $1 FOR UPDATE",
+        )
+        .bind(intent_uuid)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(DbError::NotFound)?;
 
         let intent_status_str: String = intent_row.try_get("status")?;
         let intent_version: i64 = intent_row.try_get("version")?;
+        let intent_amount: i64 = intent_row.try_get("amount_minor")?;
+        let intent_currency: String = intent_row.try_get("currency")?;
+
+        if evidence.amount.amount_minor() != intent_amount
+            || evidence.amount.currency().code() != intent_currency.trim()
+        {
+            return Err(DbError::InvalidEvidence(
+                "evidence amount or currency does not match payment intent".to_owned(),
+            ));
+        }
+
         let intent_status = parse_intent_status(&intent_status_str)?;
         if !intent_status.can_transition_to(IntentStatus::Paid) {
             return Err(DbError::InvalidState(format!(
@@ -654,15 +843,28 @@ impl PaymentRepository {
         }
 
         let attempt_row = sqlx::query(
-            "SELECT status, version FROM app.payment_attempts WHERE id = $1 FOR UPDATE",
+            "SELECT status, version, operation_id, provider_key
+             FROM app.payment_attempts
+             WHERE id = $1 AND intent_id = $2
+             FOR UPDATE",
         )
         .bind(attempt_uuid)
+        .bind(intent_uuid)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(DbError::NotFound)?;
 
         let attempt_status_str: String = attempt_row.try_get("status")?;
         let attempt_version: i64 = attempt_row.try_get("version")?;
+        let operation_id: Uuid = attempt_row.try_get("operation_id")?;
+        let attempt_provider: String = attempt_row.try_get("provider_key")?;
+
+        if attempt_provider != evidence.namespace.provider {
+            return Err(DbError::InvalidEvidence(
+                "evidence provider does not match attempt provider_key".to_owned(),
+            ));
+        }
+
         let attempt_status = parse_attempt_status(&attempt_status_str)?;
         if !attempt_status.can_transition_to(AttemptStatus::Succeeded) {
             return Err(DbError::InvalidState(format!(
@@ -673,15 +875,18 @@ impl PaymentRepository {
         let raw_sha_hex = to_hex_32(&evidence.raw_sha256);
         sqlx::query(
             "INSERT INTO app.evidence_claims
-             (tenant_id, mode, provider_key, provider_tx_id, attempt_id, intent_id, amount_minor, currency, raw_sha256)
-             VALUES ($1, $2::app.environment_mode, $3, $4, $5, $6, $7, $8, $9)",
+             (tenant_id, mode, provider_key, provider_account_ref, provider_tx_id,
+              attempt_id, intent_id, operation_id, amount_minor, currency, raw_sha256)
+             VALUES ($1, $2::app.environment_mode, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
         )
         .bind(tenant_uuid)
         .bind(ctx.mode().as_str())
         .bind(&evidence.namespace.provider)
+        .bind(&evidence.namespace.account_ref)
         .bind(&evidence.provider_credit_id)
         .bind(attempt_uuid)
         .bind(intent_uuid)
+        .bind(operation_id)
         .bind(evidence.amount.amount_minor())
         .bind(evidence.amount.currency().code())
         .bind(raw_sha_hex)
@@ -727,8 +932,9 @@ impl PaymentRepository {
         )
         .await?;
 
+        // Pass the EXACT SAME PostgreSQL transaction to Chinche's ledger and Krishiv's outbox.
         ledger
-            .post_journal(journal)
+            .post_journal_in_tx(&mut tx, journal)
             .await
             .map_err(|e| DbError::Integration(e.to_string()))?;
 

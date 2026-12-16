@@ -106,10 +106,10 @@ impl From<DbError> for AppError {
             DbError::IdempotencyConflict | DbError::DuplicateMerchantReference => {
                 Self::IdempotencyConflict
             }
-            DbError::OperationInProgress | DbError::DuplicateEvidenceClaim => {
-                Self::OperationInProgress
-            }
-            DbError::InvalidState(m) => Self::Validation {
+            DbError::OperationInProgress
+            | DbError::DuplicateEvidenceClaim
+            | DbError::StaleLease => Self::OperationInProgress,
+            DbError::InvalidState(m) | DbError::InvalidEvidence(m) => Self::Validation {
                 message: m,
                 fields: Vec::new(),
             },
