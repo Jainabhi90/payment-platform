@@ -1,0 +1,53 @@
+use contracts::{
+    ErrorCode, ErrorEnvelope, EventEnvelope, EventType, ModeDto, MoneyDto, PaymentEventData,
+};
+use domain::{EnvironmentMode, Money};
+
+#[test]
+fn money_dto_roundtrips_with_domain_money() {
+    let money = Money::inr(299_900).expect("valid money");
+    let dto = MoneyDto::from(money);
+    assert_eq!(dto.amount_minor, "299900");
+    assert_eq!(dto.currency, "INR");
+
+    let back = Money::try_from(&dto).expect("valid dto");
+    assert_eq!(back, money);
+
+    let invalid = MoneyDto {
+        amount_minor: "0299900".to_string(),
+        currency: "INR".to_string(),
+    };
+    assert!(Money::try_from(&invalid).is_err());
+}
+
+#[test]
+fn error_envelope_and_event_envelope_construct_cleanly() {
+    let err = ErrorEnvelope::new(
+        ErrorCode::IdempotencyConflict,
+        "Idempotency key reused with a different request payload.",
+        "req_01",
+        Some("op_01".to_string()),
+    );
+    assert_eq!(err.error.code, ErrorCode::IdempotencyConflict);
+    assert_eq!(err.error.operation_id.as_deref(), Some("op_01"));
+
+    let evt = EventEnvelope {
+        id: "evt_01".to_string(),
+        event_type: EventType::PaymentPaid,
+        schema_version: "1".to_string(),
+        mode: ModeDto::from(EnvironmentMode::Test),
+        tenant_id: "33333333-3333-4333-8333-333333333333".to_string(),
+        occurred_at: "2026-12-16T10:00:00Z".to_string(),
+        aggregate_id: "pi_01".to_string(),
+        aggregate_version: 4,
+        data: PaymentEventData {
+            order_id: "ord_01".to_string(),
+            amount_minor: "299900".to_string(),
+            currency: "INR".to_string(),
+            status: "PAID".to_string(),
+            settlement_status: "EXPECTED".to_string(),
+        },
+    };
+    assert_eq!(evt.aggregate_version, 4);
+    assert_eq!(evt.mode, ModeDto::Test);
+}
