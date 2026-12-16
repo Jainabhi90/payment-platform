@@ -12,7 +12,7 @@
 | **F0-INFRA-01** | Local Docker PostgreSQL 17 (`compose.local.yaml`) | **Done** | `gateway-db` (`15432->5432`) & `fake-bank-db` (`15433->5432`) healthy; both `PostgreSQL 17.12` |
 | **F0-INFRA-02** | Canonical `app.*` UUID schema (`0001`–`0006`) & 22-check RLS suite | **Done** | Reconciled with `F0-database-foundation.zip`; `tests/f0_verification.sql` (`22/22 PASS`) + `scripts/verify-f0-db.sh` (`PASS`) |
 | **F0-INFRA-03** | Isolated backup & restore test | **Done** | `pg_dump -Fc` restored to `gateway_restore_test`, verified, and dropped |
-| **F0-INFRA-04** | SQLx `_sqlx_migrations` runner & Rust `PgPool` test | **Pending Approval** | Requires approval to install `sqlx-cli` and add `sqlx` crate to `Cargo.toml` |
+| **F0-INFRA-04** | SQLx `_sqlx_migrations` runner & Rust `PgPool` test | **Done** | `sqlx 0.9.1` + `sqlx-cli 0.9.1`; fresh/upgrade/baseline migrations verified; `pg_pool_isolation` (`max_connections(1)`) passed |
 | **F0-INFRA-05** | Shared Supabase (`gfwbcugcycnezguxwfts`) remote sync | **Gated / Blocked** | `supabase_mcp` disconnected (`404 No such refresh token found`); `0006` not applied remotely |
 | **F0-CI-01** | GitHub Actions CI (`ci.yml`) | **Done** | `rust`, `security` (`gitleaks`, `cargo-audit`), and `postgres-integration` (`0001`–`0006` + `22/22` + runtime checks) |
 | **M0 / M1 (V0)** | V0 business modules & full-stack Compose | **Not Started** | Out of F0 scope |
