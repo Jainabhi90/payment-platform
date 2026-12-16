@@ -35,3 +35,10 @@ stateDiagram-v2
 
 - Orthogonal flags (`late_credit`, `excess_credit`, `evidence_mismatch`, `refund_pending`, `settlement_late`) attach without overwriting primary states.
 - Every state transition records: `previous_state`, `next_state`, `actor`, `reason`, `evidence_id`, `expected_version` (CAS / row lock), and `occurred_at`.
+
+## 4. Domain Rules and Application Handoff
+
+- Start the first attempt on an open, unpaid order. Retry a failed intent only on an open order and only when every prior attempt has been retired as failed. Retire a prepared attempt only after proving its operation was never sent. An unresolved attempt keeps its original operation ID for inquiry.
+- Dispatch requires a durable created attempt on an open order with a processing intent and no competing attempt. A definitive no-credit response can fail a dispatched attempt. For a lost response, record `UNKNOWN` before applying authenticated final inquiry. A provisional result leaves the existing state unchanged.
+- Verified late credit can mark a collecting intent paid. Record the late-credit flag even when merchant policy keeps the order expired for review. A closed order and a paid intent cannot be reopened by this state machine.
+- Application commands must authenticate and match inquiry evidence, verify that the attempt belongs to the same tenant, mode, intent and order, confirm failure applies to the active attempt, and serialize attempt reservation and dispatch decisions. Deduplicate replayed events before calling the rules. Atomically commit accepted changes, their audit records, evidence claims, journal and outbox as applicable. Route a genuine second credit to excess-credit handling.
