@@ -149,9 +149,6 @@ jobs:
         with:
           toolchain: 1.100.1
 
-      - name: Cache Cargo registry and build
-        uses: Swatinem/rust-cache@5cb072d7354962be830356aa6b146f612846014 # v2.7.5
-
       - name: Run Rust PgPool tenant isolation test
         env:
           DATABASE_URL: postgres://gateway_app:ci_gw_app_pw@127.0.0.1:15432/gateway_sandbox
