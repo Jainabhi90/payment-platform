@@ -32,9 +32,9 @@ docker-logs:
 	$(COMPOSE_CMD) logs --tail=100
 
 db-migrate:
-	@bash -c 'set -euo pipefail; set -a; source .env; set +a; \
-		for f in migrations/gateway/000*.sql; do docker exec -i payment-platform-local-gateway-db-1 psql -U gateway_admin -d gateway_sandbox -v ON_ERROR_STOP=1 < "$$f"; done; \
-		for f in migrations/fake-bank/*.sql; do psql "$$FAKE_BANK_MIGRATION_DATABASE_URL" -v ON_ERROR_STOP=1 -f "$$f"; done'
+	@bash -c 'set -euo pipefail; set -a; source .env; source .env.docker.local; set +a; \
+		sqlx migrate run --source migrations/gateway --database-url "postgres://gateway_admin:$${GATEWAY_ADMIN_PASSWORD}@127.0.0.1:$${GATEWAY_DB_PORT:-15432}/gateway_sandbox"; \
+		sqlx migrate run --source migrations/fake-bank --database-url "$$FAKE_BANK_MIGRATION_DATABASE_URL"'
 
 db-verify:
 	@bash -c 'set -euo pipefail; \

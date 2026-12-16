@@ -144,6 +144,19 @@ jobs:
           FAKE_BANK_DATABASE_URL: postgres://fakebank_app:ci_fb_app_pw@127.0.0.1:15433/fake_bank_sandbox
         run: bash scripts/verify-f0-db.sh
 
+      - name: Install Rust toolchain for PgPool isolation test
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: 1.100.1
+
+      - name: Cache Cargo registry and build
+        uses: Swatinem/rust-cache@5cb072d7354962be830356aa6b146f612846014 # v2.7.5
+
+      - name: Run Rust PgPool tenant isolation test
+        env:
+          DATABASE_URL: postgres://gateway_app:ci_gw_app_pw@127.0.0.1:15432/gateway_sandbox
+        run: cargo test --workspace --locked
+
   # Pending post-F0 jobs (not enabled until actual packages/infra exist):
   # - frontend: pnpm install --frozen-lockfile, typecheck, lint, test, build (M1/M2)
   # - docker-smoke: Docker Compose full-stack build & health checks (M0/M1)
