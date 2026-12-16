@@ -18,6 +18,18 @@ pub enum EventType {
     ReconCaseUpdated,
 }
 
+impl From<domain::payment::orchestration::PaymentNotice> for EventType {
+    fn from(notice: domain::payment::orchestration::PaymentNotice) -> Self {
+        use domain::payment::orchestration::PaymentNotice;
+        match notice {
+            PaymentNotice::Processing => Self::PaymentProcessing,
+            PaymentNotice::Paid => Self::PaymentPaid,
+            PaymentNotice::Failed => Self::PaymentFailed,
+            PaymentNotice::ReviewOpened => Self::PaymentReviewOpened,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModeDto {

@@ -1,6 +1,7 @@
 //! Pure payment rules. Application commands supply scoped state and verified evidence.
 
 pub mod evidence;
+pub mod orchestration;
 pub mod recovery;
 pub mod routing;
 
