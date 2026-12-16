@@ -12,12 +12,25 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 name = "api"
 version = "0.1.0"
 dependencies = [
+ "application",
  "axum",
+ "contracts",
+ "database",
+ "domain",
  "reqwest",
  "serde",
  "sqlx",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "application"
+version = "0.1.0"
+dependencies = [
+ "contracts",
+ "database",
+ "domain",
 ]
 
 [[package]]
@@ -243,6 +256,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "46e5308b8efe0682b61acf9a49226e64aadfad52dfe9d6e21566550b0bc3ae13"
 dependencies = [
  "cmov",
+]
+
+[[package]]
+name = "database"
+version = "0.1.0"
+dependencies = [
+ "contracts",
+ "domain",
+ "sqlx",
 ]
 
 [[package]]

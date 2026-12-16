@@ -2,7 +2,9 @@
 resolver = "2"
 members = [
     "apps/api",
+    "crates/application",
     "crates/contracts",
+    "crates/database",
     "crates/domain",
 ]
 
@@ -12,7 +14,10 @@ rust-version = "1.100.1"
 publish = false
 
 [workspace.dependencies]
+application = { path = "crates/application" }
 axum = "0.8"
+contracts = { path = "crates/contracts" }
+database = { path = "crates/database" }
 domain = { path = "crates/domain" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }

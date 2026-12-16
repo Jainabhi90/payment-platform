@@ -1,7 +1,11 @@
+pub mod api;
 pub mod error;
 pub mod events;
 pub mod money;
 
+pub use api::{
+    AttemptResponse, CreateAttemptRequest, CreateOrderRequest, OrderResponse, PaymentRail,
+};
 pub use error::{ErrorBody, ErrorCode, ErrorEnvelope, FieldError};
 pub use events::{EventEnvelope, EventType, ExportManifestDto, ModeDto, PaymentEventData};
 pub use money::{MoneyDto, MoneyDtoError};
