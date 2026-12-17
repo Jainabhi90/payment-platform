@@ -1,21 +1,44 @@
-//! Durable V1 refund execution & inquiry worker (A-V1-M1A).
+//! Durable V1 refund execution & authenticated inquiry worker driven by
+//! `domain::payment::refund` (A-V1-M2A).
 
-use database::{OutboxEnqueuerPort, PaymentRepository, SqlxLedgerTxPort};
+use std::future::Future;
+
+use database::{OrchestrationLoadConfig, OutboxEnqueuerPort, PaymentRepository, SqlxLedgerTxPort};
+use domain::payment::evidence::InquiryTimePolicy;
+use domain::payment::recovery::InquiryBackoff;
+use domain::payment::refund::{
+    RefundAuthenticator, RefundClaim, RefundClaimLookup, RefundCommit, RefundError,
+    RefundInquiryObservation, RefundInquiryPlan, RefundInquiryResult, RefundJobKind,
+    RefundSubmission, begin_refund_inquiry, begin_refund_submission, finish_refund_inquiry,
+    finish_refund_submission, verify_refund_inquiry,
+};
 use domain::{
-    AccountId, Currency, EconomicEventIdentity, InitiateRefundCmd, InquireRefundQuery,
-    JournalDirection, JournalEntryInput, JournalId, JournalLineInput, Money, NormalizedOutcome,
-    OperationId, PortError, ProviderPort, RefundId, RefundStatus, TenantContext,
+    AccountId, InquireRefundQuery, JournalDirection, JournalEntryInput, JournalId,
+    JournalLineInput, PortError, ProviderPort, TenantContext,
 };
 use sqlx::{Postgres, Transaction, types::Uuid};
 
 use crate::WorkerError;
 
+/// Trusted transport that fetches raw signed refund inquiry bytes from the provider.
+/// Verification and claim decoding happen exclusively inside `verify_refund_inquiry`.
+pub trait SignedRefundInquiryTransport: Send + Sync {
+    fn fetch_signed_refund_inquiry(
+        &self,
+        query: InquireRefundQuery,
+    ) -> impl Future<Output = Result<Vec<u8>, PortError>> + Send;
+}
+
 #[derive(Debug, Clone)]
 pub struct RefundWorkerConfig {
     pub worker_id: String,
     pub lease_seconds: i64,
-    pub retry_backoff_seconds: i64,
-    pub inquiry_delay_seconds: i64,
+    pub inquiry_initial_delay_secs: u64,
+    pub inquiry_max_delay_secs: u64,
+    pub inquiry_max_attempts: u32,
+    pub inquiry_max_age_secs: u64,
+    pub inquiry_max_future_skew_secs: u64,
+    pub load: OrchestrationLoadConfig,
 }
 
 impl Default for RefundWorkerConfig {
@@ -23,8 +46,12 @@ impl Default for RefundWorkerConfig {
         Self {
             worker_id: "refund-worker-1".to_owned(),
             lease_seconds: 30,
-            retry_backoff_seconds: 5,
-            inquiry_delay_seconds: 5,
+            inquiry_initial_delay_secs: 5,
+            inquiry_max_delay_secs: 60,
+            inquiry_max_attempts: 5,
+            inquiry_max_age_secs: 300,
+            inquiry_max_future_skew_secs: 30,
+            load: OrchestrationLoadConfig::default(),
         }
     }
 }
@@ -32,28 +59,36 @@ impl Default for RefundWorkerConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RefundRunOutcome {
     Idle,
-    Completed { job_id: Uuid, job_kind: String },
-    TransitionedToUnknown { job_id: Uuid, refund_id: Uuid },
-    Rescheduled { job_id: Uuid, next_status: String },
+    Executed { job_id: Uuid, kind: RefundJobKind },
 }
 
-pub struct RefundWorker<P, L, O> {
+fn map_refund_err(e: RefundError) -> WorkerError {
+    WorkerError::Config(format!("refund domain error: {e:?}"))
+}
+
+pub struct RefundWorker<P, I, A, L, O> {
     repo: PaymentRepository,
     provider: P,
+    inquiry_transport: I,
+    authenticator: A,
     ledger: L,
     outbox: O,
     config: RefundWorkerConfig,
 }
 
-impl<P, L, O> RefundWorker<P, L, O>
+impl<P, I, A, L, O> RefundWorker<P, I, A, L, O>
 where
     P: ProviderPort,
+    I: SignedRefundInquiryTransport,
+    A: RefundAuthenticator + Send + Sync,
     L: SqlxLedgerTxPort,
     O: OutboxEnqueuerPort<Transaction<'static, Postgres>>,
 {
     pub fn new(
         repo: PaymentRepository,
         provider: P,
+        inquiry_transport: I,
+        authenticator: A,
         ledger: L,
         outbox: O,
         config: RefundWorkerConfig,
@@ -61,6 +96,8 @@ where
         Self {
             repo,
             provider,
+            inquiry_transport,
+            authenticator,
             ledger,
             outbox,
             config,
@@ -68,205 +105,203 @@ where
     }
 
     pub async fn run_once(&self, ctx: &TenantContext) -> Result<RefundRunOutcome, WorkerError> {
-        let Some(job) = self
+        let Some(orch) = self
             .repo
-            .claim_next_refund_job(ctx, &self.config.worker_id, self.config.lease_seconds)
+            .claim_next_refund_orchestration_job(
+                ctx,
+                &self.config.worker_id,
+                self.config.lease_seconds,
+                &self.config.load,
+            )
             .await?
         else {
             return Ok(RefundRunOutcome::Idle);
         };
 
-        match job.job_kind.as_str() {
-            "SUBMIT" => {
-                if job.send_started {
-                    // Crash recovery after send marker: never re-submit; move to UNKNOWN + INQUIRE.
-                    self.repo
-                        .transition_refund_to_unknown_and_enqueue_inquiry(
-                            ctx,
-                            job.refund_id,
-                            job.id,
-                            job.lease_token,
-                            self.config.inquiry_delay_seconds,
-                            "refund_send_already_started_recovering_via_inquiry",
+        let kind = orch.lease.fence.job.kind;
+        match kind {
+            RefundJobKind::Submit => {
+                match begin_refund_submission(
+                    orch.view(),
+                    orch.lease.fence,
+                    orch.lease,
+                    orch.now_sec,
+                )
+                .map_err(map_refund_err)?
+                {
+                    RefundSubmission::Commit(commit) => {
+                        self.execute_commit(ctx, &commit).await?;
+                    }
+                    RefundSubmission::Send {
+                        before_send,
+                        permit,
+                    } => {
+                        // 1. Commit durable send marker + SUBMITTING before calling provider refund API.
+                        self.execute_commit(ctx, &before_send).await?;
+
+                        // 2. Refresh locked state & consume single-use send permit immediately before I/O.
+                        let fresh = self
+                            .repo
+                            .refresh_refund_orchestration_context(
+                                ctx,
+                                orch.job_id,
+                                orch.lease.fence.generation.get(),
+                                &self.config.load,
+                            )
+                            .await?;
+                        let (cmd, receipt) = permit
+                            .authorize(fresh.view(), fresh.lease, fresh.now_sec)
+                            .map_err(map_refund_err)?;
+                        let provider_res = self.provider.initiate_refund(cmd).await;
+
+                        // 3. Reload fresh state and execute finish_refund_submission (never finalizes).
+                        let after = self
+                            .repo
+                            .refresh_refund_orchestration_context(
+                                ctx,
+                                orch.job_id,
+                                orch.lease.fence.generation.get(),
+                                &self.config.load,
+                            )
+                            .await?;
+                        let commit = finish_refund_submission(
+                            after.view(),
+                            receipt,
+                            after.lease,
+                            after.now_sec,
+                            provider_res.as_ref().ok(),
                         )
-                        .await?;
-                    return Ok(RefundRunOutcome::TransitionedToUnknown {
-                        job_id: job.id,
-                        refund_id: job.refund_id,
-                    });
-                }
-
-                // Persist durable send marker BEFORE calling provider refund API.
-                self.repo
-                    .mark_refund_send_started(ctx, job.id, job.lease_token, job.refund_id)
-                    .await?;
-
-                let amount = Money::new(job.amount_minor, Currency::Inr)
-                    .map_err(|e| WorkerError::Config(e.to_string()))?;
-                let cmd = InitiateRefundCmd {
-                    tenant: *ctx,
-                    refund_id: RefundId::from_bytes(*job.refund_id.as_bytes()),
-                    operation_id: OperationId::from_bytes(*job.operation_id.as_bytes()),
-                    idempotency_key: format!("refund-op:{}", job.operation_id),
-                    amount,
-                    provider_payment_ref: job.provider_payment_ref.clone(),
-                };
-
-                match self.provider.initiate_refund(cmd).await {
-                    Ok(_) | Err(PortError::TemporarilyUnavailable(_)) => {
-                        // Inquiry-only finality: never confirm refund from initiate_refund hint.
-                        self.repo
-                            .transition_refund_to_unknown_and_enqueue_inquiry(
-                                ctx,
-                                job.refund_id,
-                                job.id,
-                                job.lease_token,
-                                self.config.inquiry_delay_seconds,
-                                "refund_submitted_awaiting_inquiry",
-                            )
-                            .await?;
-                        Ok(RefundRunOutcome::TransitionedToUnknown {
-                            job_id: job.id,
-                            refund_id: job.refund_id,
-                        })
-                    }
-                    Err(PortError::ProviderRejected { code, message }) => {
-                        self.repo
-                            .confirm_refund_failed_tx(
-                                ctx,
-                                job.id,
-                                job.lease_token,
-                                job.refund_id,
-                                RefundStatus::Rejected,
-                                &format!("provider_rejected:{code}:{message}"),
-                                &self.outbox,
-                            )
-                            .await?;
-                        Ok(RefundRunOutcome::Completed {
-                            job_id: job.id,
-                            job_kind: "SUBMIT".to_owned(),
-                        })
-                    }
-                    Err(err) => {
-                        let next_status = self
-                            .repo
-                            .reschedule_or_dead_letter_refund_job(
-                                ctx,
-                                job.id,
-                                job.lease_token,
-                                self.config.retry_backoff_seconds,
-                                &err.to_string(),
-                            )
-                            .await?;
-                        Ok(RefundRunOutcome::Rescheduled {
-                            job_id: job.id,
-                            next_status,
-                        })
+                        .map_err(map_refund_err)?;
+                        self.execute_commit(ctx, &commit).await?;
                     }
                 }
             }
-            "INQUIRE" => {
-                let query = InquireRefundQuery {
-                    tenant: *ctx,
-                    refund_id: RefundId::from_bytes(*job.refund_id.as_bytes()),
-                    operation_id: OperationId::from_bytes(*job.operation_id.as_bytes()),
-                    provider_refund_ref: None,
-                };
-                match self.provider.inquire_refund(query).await {
-                    Ok(ev) if ev.is_final && ev.outcome == NormalizedOutcome::Succeeded => {
-                        self.repo
-                            .confirm_refund_succeeded_tx(
-                                ctx,
-                                job.id,
-                                job.lease_token,
-                                job.refund_id,
-                                &ev,
-                                build_refund_test_journal,
-                                &self.ledger,
-                                &self.outbox,
-                            )
-                            .await?;
-                        Ok(RefundRunOutcome::Completed {
-                            job_id: job.id,
-                            job_kind: "INQUIRE".to_owned(),
-                        })
+            RefundJobKind::Inquiry | RefundJobKind::ReviewInquiry => {
+                let backoff = InquiryBackoff::new(
+                    self.config.inquiry_initial_delay_secs,
+                    self.config.inquiry_max_delay_secs,
+                    self.config.inquiry_max_attempts,
+                )
+                .ok_or_else(|| WorkerError::Config("invalid refund inquiry backoff".to_owned()))?;
+
+                match begin_refund_inquiry(
+                    orch.view(),
+                    orch.lease.fence,
+                    orch.lease,
+                    backoff,
+                    orch.now_sec,
+                )
+                .map_err(map_refund_err)?
+                {
+                    RefundInquiryPlan::Commit(commit) => {
+                        self.execute_commit(ctx, &commit).await?;
                     }
-                    Ok(ev) if ev.is_final && ev.outcome == NormalizedOutcome::Failed => {
-                        self.repo
-                            .confirm_refund_failed_tx(
-                                ctx,
-                                job.id,
-                                job.lease_token,
-                                job.refund_id,
-                                RefundStatus::Failed,
-                                "provider_refund_inquiry_failed",
-                                &self.outbox,
-                            )
-                            .await?;
-                        Ok(RefundRunOutcome::Completed {
-                            job_id: job.id,
-                            job_kind: "INQUIRE".to_owned(),
-                        })
-                    }
-                    Ok(_) => {
-                        let next_status = self
+                    RefundInquiryPlan::Call(call) => {
+                        let raw_res = self
+                            .inquiry_transport
+                            .fetch_signed_refund_inquiry(call.query().clone())
+                            .await;
+                        let after = self
                             .repo
-                            .reschedule_or_dead_letter_refund_job(
+                            .refresh_refund_orchestration_context(
                                 ctx,
-                                job.id,
-                                job.lease_token,
-                                self.config.inquiry_delay_seconds,
-                                "refund_inquiry_non_final",
+                                orch.job_id,
+                                orch.lease.fence.generation.get(),
+                                &self.config.load,
                             )
                             .await?;
-                        Ok(RefundRunOutcome::Rescheduled {
-                            job_id: job.id,
-                            next_status,
-                        })
-                    }
-                    Err(err) => {
-                        let next_status = self
-                            .repo
-                            .reschedule_or_dead_letter_refund_job(
-                                ctx,
-                                job.id,
-                                job.lease_token,
-                                self.config.retry_backoff_seconds,
-                                &err.to_string(),
-                            )
-                            .await?;
-                        Ok(RefundRunOutcome::Rescheduled {
-                            job_id: job.id,
-                            next_status,
-                        })
+
+                        let result = match raw_res {
+                            Ok(bytes) => RefundInquiryResult::Response(verify_refund_inquiry(
+                                &self.authenticator,
+                                &after.operation,
+                                InquiryTimePolicy {
+                                    now: after.now_sec,
+                                    max_age: self.config.inquiry_max_age_secs,
+                                    max_future_skew: self.config.inquiry_max_future_skew_secs,
+                                },
+                                &bytes,
+                            )),
+                            Err(_) => RefundInquiryResult::Transport,
+                        };
+
+                        let stored_claim = match &result {
+                            RefundInquiryResult::Response(Ok(RefundInquiryObservation::Final(
+                                ev,
+                            ))) => {
+                                let ns = &ev.evidence().namespace;
+                                self.repo
+                                    .lookup_refund_claim_for_domain(
+                                        ctx,
+                                        &ns.provider,
+                                        &ns.account_ref,
+                                        &ev.evidence().provider_credit_id,
+                                    )
+                                    .await?
+                            }
+                            _ => None,
+                        };
+                        let lookup = match &stored_claim {
+                            Some(claim) => RefundClaimLookup::Claimed(claim),
+                            None if matches!(
+                                &result,
+                                RefundInquiryResult::Response(Ok(RefundInquiryObservation::Final(
+                                    _
+                                )))
+                            ) =>
+                            {
+                                RefundClaimLookup::Unclaimed
+                            }
+                            None => RefundClaimLookup::NotApplicable,
+                        };
+
+                        let commit = finish_refund_inquiry(
+                            after.view(),
+                            *call,
+                            after.lease,
+                            backoff,
+                            after.now_sec,
+                            result,
+                            lookup,
+                        )
+                        .map_err(map_refund_err)?;
+                        self.execute_commit(ctx, &commit).await?;
                     }
                 }
-            }
-            other => {
-                let next_status = self
-                    .repo
-                    .reschedule_or_dead_letter_refund_job(
-                        ctx,
-                        job.id,
-                        job.lease_token,
-                        self.config.retry_backoff_seconds,
-                        &format!("unsupported refund job kind: {other}"),
-                    )
-                    .await?;
-                Ok(RefundRunOutcome::Rescheduled {
-                    job_id: job.id,
-                    next_status,
-                })
             }
         }
+
+        Ok(RefundRunOutcome::Executed {
+            job_id: orch.job_id,
+            kind,
+        })
+    }
+
+    async fn execute_commit(
+        &self,
+        ctx: &TenantContext,
+        commit: &RefundCommit,
+    ) -> Result<(), WorkerError> {
+        self.repo
+            .execute_refund_commit(
+                ctx,
+                commit,
+                &self.config.load,
+                build_refund_test_journal,
+                &self.ledger,
+                &self.outbox,
+            )
+            .await?;
+        Ok(())
     }
 }
 
-fn build_refund_test_journal(event: EconomicEventIdentity, amount: Money) -> JournalEntryInput {
+fn build_refund_test_journal(claim: &RefundClaim) -> JournalEntryInput {
+    let amount = claim.amount;
     JournalEntryInput {
-        journal_id: JournalId::new(event.event_id.as_uuid()),
-        tenant: TenantContext::new(event.tenant_id, event.mode),
-        source_event: event,
+        journal_id: JournalId::new(claim.event.event_id.as_uuid()),
+        tenant: TenantContext::new(claim.event.tenant_id, claim.event.mode),
+        source_event: claim.event,
         lines: vec![
             JournalLineInput {
                 account_id: AccountId::from_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]),
