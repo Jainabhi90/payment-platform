@@ -19,7 +19,7 @@ use super::{
     },
     routing::{
         ProviderCandidate, RouteDecision, RouteError, RouteHistory, RoutePolicy, RouteRequest,
-        select_route_from,
+        canonical_identity, select_route_from,
     },
     transition_attempt, transition_intent, transition_order,
 };
@@ -78,7 +78,11 @@ impl PaymentOperation {
             return Err(OrchestrationError::InvalidInitiation);
         }
         let request = route.request();
-        if !request.tenant.is_test() || request.amount.is_zero() {
+        if !request.tenant.is_test()
+            || request.amount.is_zero()
+            || !canonical_identity(&route.chosen().provider_key)
+            || !canonical_identity(&route.chosen().account_ref)
+        {
             return Err(OrchestrationError::ScopeMismatch);
         }
         let expected = route.expected_inquiry(

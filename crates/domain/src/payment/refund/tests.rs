@@ -1,5 +1,6 @@
 use super::*;
 use crate::payment::evidence::{AuthenticationFailed, InquiryTimePolicy, PaymentIdentity};
+use crate::payment::orchestration::CreditKey;
 use crate::{
     AccountId, AttemptId, Currency, EnvironmentMode, EvidenceId, JournalDirection, JournalId,
     JournalLineInput, MAX_MONEY_MINOR, NormalizedEvidence, OrderId, TenantId,
@@ -11,34 +12,37 @@ fn money(value: i64) -> Money {
 
 fn capture(total: i64) -> RefundCapture {
     let tenant = TenantContext::new(TenantId::from_bytes([1; 16]), EnvironmentMode::Test);
-    RefundCapture::from_committed(
-        CreditClaim {
-            namespace: EvidenceNamespace {
-                provider: "bank-a".into(),
-                account_ref: "merchant-processor-a".into(),
-                mode: tenant.mode(),
-            },
-            provider_credit_id: "provider-capture-1".into(),
-            payment: PaymentIdentity {
-                tenant,
-                operation_id: OperationId::from_bytes([2; 16]),
-                attempt_id: AttemptId::from_bytes([3; 16]),
-                order_id: OrderId::from_bytes([4; 16]),
-                order_reference: "fees".into(),
-                beneficiary: "merchant".into(),
-            },
-            amount: money(total),
+    let claim = CreditClaim {
+        namespace: EvidenceNamespace {
+            provider: "bank-a".into(),
+            account_ref: "merchant-processor-a".into(),
+            mode: tenant.mode(),
         },
-        EconomicEventIdentity {
+        provider_credit_id: "provider-capture-1".into(),
+        payment: PaymentIdentity {
+            tenant,
+            operation_id: OperationId::from_bytes([2; 16]),
+            attempt_id: AttemptId::from_bytes([3; 16]),
+            order_id: OrderId::from_bytes([4; 16]),
+            order_reference: "fees".into(),
+            beneficiary: "merchant".into(),
+        },
+        amount: money(total),
+    };
+    let binding = CreditBinding {
+        key: CreditKey {
+            namespace: &claim.namespace,
+            provider_credit_id: &claim.provider_credit_id,
+        },
+        event: EconomicEventIdentity {
             event_id: EconomicEventId::from_bytes([5; 16]),
             tenant_id: tenant.tenant_id(),
             mode: tenant.mode(),
             kind: EconomicEventKind::PaymentCaptured,
             template_version: 1,
         },
-        "provider-payment-1".into(),
-    )
-    .unwrap()
+    };
+    RefundCapture::from_committed(&claim, binding, "provider-payment-1".into()).unwrap()
 }
 
 fn caps(provider: &str) -> ProviderCapabilities {
@@ -127,6 +131,7 @@ impl Book {
             status: S::Requested,
             version,
             held,
+            finality_held: false,
             job: Some(job),
             progress: InquiryProgress::default(),
             claim: None,
@@ -143,6 +148,7 @@ struct Row {
     status: S,
     version: u64,
     held: Money,
+    finality_held: bool,
     job: Option<RefundLease>,
     progress: InquiryProgress,
     claim: Option<RefundClaim>,
@@ -158,6 +164,7 @@ impl Row {
             status: self.status,
             version: self.version,
             reservation: self.held,
+            finality_held: self.finality_held,
             inquiry: self.progress,
             capture: book.snapshot(),
         }
@@ -187,6 +194,7 @@ impl Row {
         row.status = cmd.status();
         row.version = cmd.refund_version().next;
         row.held = cmd.reservation();
+        row.finality_held |= cmd.hold_refunds();
         if fail == Some(Fault::Balance) {
             return Err(RefundError::InvalidBalance);
         }
@@ -212,7 +220,9 @@ impl Row {
             row.progress = progress;
         }
         match cmd.job() {
-            RefundJobUpdate::RecordSend => row.job.as_mut().unwrap().send_started = true,
+            RefundJobUpdate::RecordSend(marker) => {
+                row.job.as_mut().unwrap().send_marker = RefundSendMarker::Recorded(marker)
+            }
             RefundJobUpdate::Finish => row.job = None,
             RefundJobUpdate::EnqueueInquiry(job) => row.job = Some(lease(job, 2, 1)),
             RefundJobUpdate::DeferUntil(_) => {
@@ -242,7 +252,7 @@ fn lease(job: RefundJob, row: u8, generation: u64) -> RefundLease {
             generation: NonZeroU64::new(generation).unwrap(),
         },
         expires_at: 500,
-        send_started: false,
+        send_marker: RefundSendMarker::Unsent,
     }
 }
 
@@ -277,7 +287,14 @@ fn submit(book: &mut Book, row: &mut Row, now: u64) -> RefundSendReceipt {
     let RefundSubmission::Send {
         before_send,
         permit,
-    } = begin_refund_submission(row.view(book), lease.fence, lease, now).unwrap()
+    } = begin_refund_submission(
+        row.view(book),
+        lease.fence,
+        lease,
+        now,
+        Uuid::from_bytes([80; 16]),
+    )
+    .unwrap()
     else {
         panic!("expected send");
     };
@@ -696,9 +713,14 @@ fn stale_submit_and_inquiry_are_fenced_by_row_identity_generation_and_expiry() {
         finish_refund_submission(row.view(&book), receipt, replacement, 101, None),
         Err(RefundError::StaleLease)
     );
-    let RefundSubmission::Commit(recovery) =
-        begin_refund_submission(row.view(&book), replacement.fence, replacement, 101).unwrap()
-    else {
+    let RefundSubmission::Commit(recovery) = begin_refund_submission(
+        row.view(&book),
+        replacement.fence,
+        replacement,
+        101,
+        Uuid::from_bytes([81; 16]),
+    )
+    .unwrap() else {
         panic!("must not send again");
     };
     row.commit(&mut book, &recovery, 101, None).unwrap();
@@ -1046,4 +1068,358 @@ fn authenticated_pending_does_not_clear_unknown_or_release_money() {
     assert_eq!(row.reviews, [RefundReview::InquiryExhausted]);
     assert_eq!(book.balance.reserved(), money(100));
     assert_eq!(book.balance.refunded(), money(0));
+}
+
+#[test]
+fn competing_send_permits_only_authorize_the_committed_marker() {
+    let mut book = Book::new(100);
+    let mut row = prepare(&mut book, 11, 60);
+    let lease = row.lease();
+    let plan = |marker| begin_refund_submission(row.view(&book), lease.fence, lease, 100, marker);
+    assert_eq!(
+        plan(Uuid::from_bytes([0; 16])),
+        Err(RefundError::InvalidRequest)
+    );
+    let RefundSubmission::Send {
+        before_send: winner,
+        permit: winner_permit,
+    } = plan(Uuid::from_bytes([82; 16])).unwrap()
+    else {
+        panic!("winner");
+    };
+    let RefundSubmission::Send {
+        before_send: loser,
+        permit: loser_permit,
+    } = plan(Uuid::from_bytes([83; 16])).unwrap()
+    else {
+        panic!("loser");
+    };
+    row.commit(&mut book, &winner, 100, None).unwrap();
+    assert_eq!(
+        row.commit(&mut book, &loser, 100, None),
+        Err(RefundError::StaleVersion)
+    );
+    assert_eq!(
+        loser_permit.authorize(row.view(&book), row.lease(), 100),
+        Err(RefundError::StaleLease)
+    );
+    let (_, receipt) = winner_permit
+        .authorize(row.view(&book), row.lease(), 100)
+        .unwrap();
+    let outcome =
+        finish_refund_submission(row.view(&book), receipt, row.lease(), 101, None).unwrap();
+    row.job.as_mut().unwrap().send_marker = RefundSendMarker::LegacyStarted;
+    assert_eq!(
+        row.commit(&mut book, &outcome, 101, None),
+        Err(RefundError::StaleLease)
+    );
+
+    let lease = row.lease();
+    let RefundSubmission::Commit(recover) = begin_refund_submission(
+        row.view(&book),
+        lease.fence,
+        lease,
+        101,
+        Uuid::from_bytes([84; 16]),
+    )
+    .unwrap() else {
+        panic!("legacy send marker can only recover by inquiry");
+    };
+    row.commit(&mut book, &recover, 101, None).unwrap();
+    assert_eq!(row.status, S::Unknown);
+    assert_eq!(book.balance.reserved(), money(60));
+}
+
+#[test]
+fn wrongly_scoped_claim_is_a_lookup_error_but_real_conflict_freezes_that_refund() {
+    let mut book = Book::new(100);
+    let mut winner = prepare(&mut book, 11, 40);
+    let mut other = prepare(&mut book, 12, 60);
+    lose_response(&mut book, &mut winner, 100);
+    lose_response(&mut book, &mut other, 100);
+    let won = final_plan(
+        &book,
+        &winner,
+        102,
+        claims(
+            &winner.op,
+            NormalizedOutcome::Succeeded,
+            "shared-key",
+            102,
+            1,
+        ),
+        RefundClaimLookup::Unclaimed,
+    );
+    winner.commit(&mut book, &won, 102, None).unwrap();
+    let actual = winner.claim.as_ref().unwrap();
+    let mut wrong = actual.clone();
+    wrong.namespace.account_ref.push_str("-other");
+    let observed = verify(
+        &other.op,
+        claims(
+            &other.op,
+            NormalizedOutcome::Succeeded,
+            "shared-key",
+            103,
+            2,
+        ),
+        103,
+    );
+    assert_eq!(
+        finish_refund_inquiry(
+            other.view(&book),
+            inquiry(&book, &other, 103),
+            other.lease(),
+            backoff(),
+            103,
+            RefundInquiryResult::Response(observed),
+            RefundClaimLookup::Claimed(&wrong)
+        ),
+        Err(RefundError::ClaimLookupMismatch)
+    );
+    assert!(!book.held);
+    let conflict = final_plan(
+        &book,
+        &other,
+        103,
+        claims(
+            &other.op,
+            NormalizedOutcome::Succeeded,
+            "shared-key",
+            103,
+            3,
+        ),
+        RefundClaimLookup::Claimed(actual),
+    );
+    other.commit(&mut book, &conflict, 103, None).unwrap();
+    assert!(book.held && other.finality_held);
+    assert_eq!(other.status, S::Unknown);
+    for (now, outcome, provider_ref, lookup) in [
+        (
+            104,
+            NormalizedOutcome::Failed,
+            "",
+            RefundClaimLookup::NotApplicable,
+        ),
+        (
+            105,
+            NormalizedOutcome::Succeeded,
+            "another-key",
+            RefundClaimLookup::Unclaimed,
+        ),
+    ] {
+        other.review_job(u8::try_from(now).unwrap());
+        let contradictory = final_plan(
+            &book,
+            &other,
+            now,
+            claims(&other.op, outcome, provider_ref, now, 4),
+            lookup,
+        );
+        assert_eq!(contradictory.review(), Some(RefundReview::FinalityHeld));
+        assert!(
+            contradictory.evidence().is_some()
+                && contradictory.claim().is_none()
+                && contradictory.outbox().is_none()
+        );
+        other.commit(&mut book, &contradictory, now, None).unwrap();
+        assert_eq!(book.balance.refunded(), money(40));
+        assert_eq!(book.balance.reserved(), money(60));
+    }
+}
+
+#[test]
+fn tx_rejects_stale_inquiry_progress_and_review_holds_even_if_revisions_match() {
+    let mut book = Book::new(100);
+    let mut row = prepare(&mut book, 11, 60);
+    lose_response(&mut book, &mut row, 100);
+    let payload = claims(&row.op, NormalizedOutcome::Succeeded, "refund-id-1", 103, 1);
+    let plan = final_plan(&book, &row, 103, payload, RefundClaimLookup::Unclaimed);
+    let baseline = row.view(&book);
+    for altered in [
+        RefundView {
+            inquiry: InquiryProgress {
+                completed: 1,
+                last_completed_at: Some(102),
+            },
+            ..baseline
+        },
+        RefundView {
+            finality_held: true,
+            ..baseline
+        },
+        RefundView {
+            capture: CaptureRefunds {
+                held: true,
+                ..baseline.capture
+            },
+            ..baseline
+        },
+        RefundView {
+            reservation: money(0),
+            ..baseline
+        },
+    ] {
+        assert!(plan.validate_against(altered, row.lease(), 103).is_err());
+    }
+    assert!(plan.validate_against(baseline, row.lease(), 103).is_ok());
+}
+
+#[test]
+fn capture_key_binding_and_legacy_event_replay_remain_exact() {
+    let mut book = Book::new(100);
+    let source = &book.capture;
+    let wrong_key = CreditBinding {
+        key: CreditKey {
+            namespace: &source.claim.namespace,
+            provider_credit_id: "different-credit",
+        },
+        event: source.event,
+    };
+    assert_eq!(
+        RefundCapture::from_committed(&source.claim, wrong_key, "actual-ref".into()),
+        Err(RefundError::InvalidCapture)
+    );
+
+    let mut row = prepare(&mut book, 11, 50);
+    let prior_event = EconomicEventId::from_bytes([85; 16]);
+    let request = request(&book.capture, 11, 50);
+    row.op = RefundOperation::from_stored(
+        book.capture.clone(),
+        request,
+        "signed-bank-inquiry".into(),
+        "refund-key".into(),
+        prior_event,
+    )
+    .unwrap();
+    assert_eq!(row.op.economic_event().event_id, prior_event);
+    assert_eq!(
+        row.op.submission().idempotency_key,
+        format!("refund-op:{}", request.operation_id)
+    );
+    lose_response(&mut book, &mut row, 100);
+    let first = final_plan(
+        &book,
+        &row,
+        102,
+        claims(&row.op, NormalizedOutcome::Succeeded, "bound-event", 102, 1),
+        RefundClaimLookup::Unclaimed,
+    );
+    row.commit(&mut book, &first, 102, None).unwrap();
+    row.review_job(4);
+    let replay = final_plan(
+        &book,
+        &row,
+        103,
+        claims(&row.op, NormalizedOutcome::Succeeded, "bound-event", 103, 2),
+        RefundClaimLookup::Claimed(row.claim.as_ref().unwrap()),
+    );
+    assert!(replay.claim().is_none() && replay.review().is_none() && replay.outbox().is_none());
+    row.commit(&mut book, &replay, 103, None).unwrap();
+    assert_eq!(row.journals.len(), 1);
+    assert_eq!(row.journals[0].source_event.event_id, prior_event);
+}
+
+#[test]
+fn refund_journal_rejects_nil_journal_or_account_identity() {
+    let mut book = Book::new(100);
+    let mut row = prepare(&mut book, 11, 50);
+    lose_response(&mut book, &mut row, 100);
+    let plan = final_plan(
+        &book,
+        &row,
+        102,
+        claims(&row.op, NormalizedOutcome::Succeeded, "journal", 102, 1),
+        RefundClaimLookup::Unclaimed,
+    );
+    let valid = journal(&row.op);
+    assert!(plan.validate_journal(&valid).is_ok());
+    assert_eq!(
+        plan.validate_journal(&JournalEntryInput {
+            journal_id: JournalId::from_bytes([0; 16]),
+            ..valid.clone()
+        }),
+        Err(RefundError::InvalidJournal)
+    );
+    for index in [0, 1] {
+        let mut forged = valid.clone();
+        forged.lines[index].account_id = AccountId::from_bytes([0; 16]);
+        assert_eq!(
+            plan.validate_journal(&forged),
+            Err(RefundError::InvalidJournal)
+        );
+    }
+}
+
+#[test]
+fn interleaved_partial_refunds_conserve_balance_for_every_small_split_and_terminal_pair() {
+    for a in 1..=4 {
+        for b in 1..=4 {
+            for success_a in [false, true] {
+                for success_b in [false, true] {
+                    for reverse in [false, true] {
+                        let mut book = Book::new(6);
+                        let mut first = prepare(&mut book, 11, a);
+                        if a + b > 6 {
+                            assert_eq!(book.reserve(12, b), Err(RefundError::InsufficientBalance));
+                            continue;
+                        }
+                        let mut second = prepare(&mut book, 12, b);
+                        lose_response(&mut book, &mut first, 100);
+                        lose_response(&mut book, &mut second, 100);
+                        let outcome = |paid| {
+                            if paid {
+                                NormalizedOutcome::Succeeded
+                            } else {
+                                NormalizedOutcome::Failed
+                            }
+                        };
+                        let plan = |book: &Book, row: &Row, paid, now| {
+                            let provider_id = if paid {
+                                row.op.submit.idempotency_key.as_str()
+                            } else {
+                                ""
+                            };
+                            let lookup = if paid {
+                                RefundClaimLookup::Unclaimed
+                            } else {
+                                RefundClaimLookup::NotApplicable
+                            };
+                            final_plan(
+                                book,
+                                row,
+                                now,
+                                claims(&row.op, outcome(paid), provider_id, now, 1),
+                                lookup,
+                            )
+                        };
+                        let (winner, loser, winner_paid, loser_paid) = if reverse {
+                            (&mut second, &mut first, success_b, success_a)
+                        } else {
+                            (&mut first, &mut second, success_a, success_b)
+                        };
+                        let ready = plan(&book, winner, winner_paid, 102);
+                        let stale = plan(&book, loser, loser_paid, 102);
+                        winner.commit(&mut book, &ready, 102, None).unwrap();
+                        let committed = book.clone();
+                        assert_eq!(
+                            loser.commit(&mut book, &stale, 102, None),
+                            Err(RefundError::StaleVersion)
+                        );
+                        assert_eq!(book, committed);
+                        let recomputed = plan(&book, loser, loser_paid, 103);
+                        loser.commit(&mut book, &recomputed, 103, None).unwrap();
+
+                        let refund_total = i64::from(success_a) * a + i64::from(success_b) * b;
+                        assert_eq!(book.balance.available(), money(6 - refund_total));
+                        assert_eq!(book.balance.refunded(), money(refund_total));
+                        assert_eq!(book.balance.reserved(), money(0));
+                        assert_eq!(first.journals.len(), usize::from(success_a));
+                        assert_eq!(second.journals.len(), usize::from(success_b));
+                        assert_ne!(first.op.economic_event(), second.op.economic_event());
+                    }
+                }
+            }
+        }
+    }
 }

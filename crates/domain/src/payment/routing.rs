@@ -204,7 +204,7 @@ pub(super) fn select_route_from<'a>(
         || history.prior.iter().any(|attempt| {
             attempt.attempt_id == request.attempt_id
                 || attempt.operation_id == request.operation_id
-                || attempt.provider_key.trim().is_empty()
+                || !canonical_identity(attempt.provider_key)
         })
     {
         return Err(RouteError::StartBlocked);
@@ -274,8 +274,8 @@ fn eligible(
     candidate.enabled
         && candidate.tenant == request.tenant
         && request.tenant.is_test()
-        && !capabilities.provider_key.trim().is_empty()
-        && !candidate.account_ref.trim().is_empty()
+        && canonical_identity(&capabilities.provider_key)
+        && canonical_identity(&candidate.account_ref)
         && !candidate.fee_schedule_version.trim().is_empty()
         && candidate.payment_methods.contains(&request.method)
         && capabilities.supports_authenticated_inquiry
@@ -290,4 +290,8 @@ fn eligible(
         && now
             .checked_sub(candidate.health_observed_at)
             .is_some_and(|age| age <= policy.max_health_age)
+}
+
+pub(super) fn canonical_identity(value: &str) -> bool {
+    !value.is_empty() && value == value.trim()
 }
