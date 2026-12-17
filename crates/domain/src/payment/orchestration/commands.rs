@@ -11,7 +11,7 @@ use super::super::{
     evidence::{EvidenceError, VerifiedFinalInquiry},
     recovery::{CreditClaim, RecoveryReview},
 };
-use super::{PaymentOperation, PaymentView};
+use super::{PaymentOperation, PaymentView, RetiredPaymentAttempt};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum JobKind {
@@ -192,36 +192,39 @@ impl CreditPosting {
         template_version: u32,
         journal: &JournalEntryInput,
     ) -> bool {
-        if self.economic_event(event_id, template_version) != Some(journal.source_event)
-            || journal.validate().is_err()
-        {
-            return false;
-        }
-        let debit_accounts: BTreeSet<_> = journal
-            .lines
-            .iter()
-            .filter(|line| line.direction == JournalDirection::Debit)
-            .map(|line| line.account_id)
-            .collect();
-        if journal.lines.iter().any(|line| {
-            line.direction == JournalDirection::Credit && debit_accounts.contains(&line.account_id)
-        }) {
-            return false;
-        }
-        let amount = self.claim.amount;
-        let debits = journal.lines.iter().try_fold(0_i128, |total, line| {
-            if line.amount.currency() != amount.currency() {
-                return None;
-            }
-            match line.direction {
-                JournalDirection::Debit => {
-                    total.checked_add(i128::from(line.amount.amount_minor()))
-                }
-                JournalDirection::Credit => Some(total),
-            }
-        });
-        debits == Some(i128::from(amount.amount_minor()))
+        self.economic_event(event_id, template_version) == Some(journal.source_event)
+            && journal_matches(self.claim.amount, journal)
     }
+}
+
+pub(in crate::payment) fn journal_matches(
+    amount: crate::Money,
+    journal: &JournalEntryInput,
+) -> bool {
+    if journal.validate().is_err() {
+        return false;
+    }
+    let debit_accounts: BTreeSet<_> = journal
+        .lines
+        .iter()
+        .filter(|line| line.direction == JournalDirection::Debit)
+        .map(|line| line.account_id)
+        .collect();
+    if journal.lines.iter().any(|line| {
+        line.direction == JournalDirection::Credit && debit_accounts.contains(&line.account_id)
+    }) {
+        return false;
+    }
+    let debits = journal.lines.iter().try_fold(0_i128, |total, line| {
+        if line.amount.currency() != amount.currency() {
+            return None;
+        }
+        match line.direction {
+            JournalDirection::Debit => total.checked_add(i128::from(line.amount.amount_minor())),
+            JournalDirection::Credit => Some(total),
+        }
+    });
+    debits == Some(i128::from(amount.amount_minor()))
 }
 
 /// A single atomic transaction command. Validate the lease generation/expiry and aggregate
@@ -288,6 +291,23 @@ impl CommitGuard {
 }
 
 impl PaymentCommit {
+    /// Persist this proof along with the failed attempt and its audit.
+    pub fn retirement(
+        &self,
+        operation: &PaymentOperation,
+    ) -> Result<Option<RetiredPaymentAttempt>, CommitError> {
+        self.validate_for(operation)?;
+        Ok(self.failure.map(|proof| RetiredPaymentAttempt {
+            tenant: operation.initiation.tenant,
+            intent_id: operation.intent_id,
+            order_id: operation.initiation.order_id,
+            attempt_id: operation.initiation.attempt_id,
+            operation_id: operation.initiation.operation_id,
+            provider_key: operation.route().chosen().provider_key.clone(),
+            proof,
+        }))
+    }
+
     /// Run in the transaction using the locked aggregate, current leased job and database clock.
     pub fn validate_against(
         &self,

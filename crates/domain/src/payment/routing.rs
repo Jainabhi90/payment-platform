@@ -181,8 +181,22 @@ pub fn select_route(
     candidates: &[ProviderCandidate],
     now: u64,
 ) -> Result<RouteDecision, RouteError> {
+    select_route_from(request, policy, history, candidates.iter(), now)
+}
+
+pub(super) fn select_route_from<'a>(
+    request: RouteRequest,
+    policy: &RoutePolicy,
+    history: RouteHistory<'_>,
+    candidates: impl IntoIterator<Item = &'a ProviderCandidate>,
+    now: u64,
+) -> Result<RouteDecision, RouteError> {
     if policy.version.trim().is_empty() {
         return Err(RouteError::InvalidPolicy);
+    }
+
+    if request.attempt_id.as_uuid().is_nil() || request.operation_id.as_uuid().is_nil() {
+        return Err(RouteError::StartBlocked);
     }
 
     let prior = history.prior.iter().map(|attempt| attempt.status);
@@ -204,7 +218,7 @@ pub fn select_route(
     let mut seen = BTreeSet::new();
     let mut ranked = Vec::new();
     for candidate in candidates
-        .iter()
+        .into_iter()
         .filter(|candidate| eligible(candidate, request, policy, now))
     {
         let key = &candidate.capabilities.provider_key;
