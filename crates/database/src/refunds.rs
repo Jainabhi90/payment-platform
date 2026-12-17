@@ -7,12 +7,12 @@ use contracts::{
     EventType, RefundEventData, RefundResponse, serialize_refund_event_json, serialize_refund_json,
 };
 use domain::payment::evidence::PaymentIdentity;
-use domain::payment::orchestration::InquiryProgress;
+use domain::payment::orchestration::{CreditBinding, CreditKey, InquiryProgress};
 use domain::payment::recovery::CreditClaim;
 use domain::payment::refund::{
     CaptureRefunds, RefundBalance, RefundCapture, RefundClaim, RefundCommit, RefundFence,
     RefundJob, RefundJobKind, RefundJobUpdate, RefundLease, RefundOperation, RefundRequest,
-    RefundReview, RefundView,
+    RefundReview, RefundSendMarker, RefundView,
 };
 use domain::{
     AttemptId, Currency, EconomicEventId, EconomicEventIdentity, EconomicEventKind,
@@ -105,6 +105,7 @@ pub struct RefundOrchestrationContext {
     pub balance: RefundBalance,
     pub capture_version: u64,
     pub refunds_held: bool,
+    pub finality_held: bool,
     pub refund_status: RefundStatus,
     pub refund_version: u64,
     pub reservation: Money,
@@ -125,6 +126,7 @@ impl RefundOrchestrationContext {
             status: self.refund_status,
             version: self.refund_version,
             reservation: self.reservation,
+            finality_held: self.finality_held,
             inquiry: self.inquiry,
         }
     }
@@ -726,7 +728,9 @@ impl PaymentRepository {
             RefundReview::CreditAlreadyClaimed => "CREDIT_ALREADY_CLAIMED",
             RefundReview::UnexpectedSuccess => "UNEXPECTED_SUCCESS",
             RefundReview::ContradictoryFailure => "CONTRADICTORY_FAILURE",
+            RefundReview::FinalityHeld => "FINALITY_HELD",
         });
+        let set_finality_held = commit.review() == Some(RefundReview::FinalityHeld);
 
         sqlx::query(
             "UPDATE app.refunds
@@ -734,7 +738,8 @@ impl PaymentRepository {
                  version = $2,
                  reserved_minor = $3,
                  provider_refund_ref = COALESCE(provider_refund_ref, $4),
-                 review_reason = COALESCE($5, review_reason)
+                 review_reason = COALESCE($5, review_reason),
+                 finality_held = (finality_held OR $8)
              WHERE id = $6 AND version = $7",
         )
         .bind(next_ref_status_str)
@@ -744,6 +749,7 @@ impl PaymentRepository {
         .bind(review_str)
         .bind(refund_uuid)
         .bind(expected_ref_ver)
+        .bind(set_finality_held)
         .execute(&mut *tx)
         .await?;
 
@@ -848,11 +854,14 @@ impl PaymentRepository {
         };
 
         match commit.job() {
-            RefundJobUpdate::RecordSend => {
-                sqlx::query("UPDATE app.refund_jobs SET send_started = true WHERE id = $1")
-                    .bind(job_uuid)
-                    .execute(&mut *tx)
-                    .await?;
+            RefundJobUpdate::RecordSend(marker) => {
+                sqlx::query(
+                    "UPDATE app.refund_jobs SET send_started = true, send_marker = $2 WHERE id = $1",
+                )
+                .bind(job_uuid)
+                .bind(to_sqlx_uuid(marker))
+                .execute(&mut *tx)
+                .await?;
             }
             RefundJobUpdate::Finish => {
                 sqlx::query(
@@ -935,13 +944,14 @@ async fn load_refund_context_in_tx(
 ) -> Result<RefundOrchestrationContext, DbError> {
     let row = sqlx::query(
         "SELECT j.id AS job_id, j.refund_id, j.operation_id, j.job_kind, j.status AS job_status,
-                j.lease_owner, j.lease_token, j.send_started, j.inquiry_completed,
+                j.lease_owner, j.lease_token, j.send_started, j.send_marker, j.inquiry_completed,
                 floor(extract(epoch from j.lease_expires_at))::bigint AS lease_expires_sec,
                 floor(extract(epoch from j.last_inquiry_at))::bigint AS last_inquiry_sec,
                 floor(extract(epoch from now()))::bigint AS now_sec,
                 r.intent_id, r.attempt_id, r.provider_key, r.provider_account_ref,
                 r.provider_payment_ref, r.amount_minor, r.reserved_minor,
-                r.status AS refund_status, r.version AS refund_version,
+                r.status AS refund_status, r.version AS refund_version, r.finality_held,
+                r.economic_event_id AS refund_event_id, r.template_version AS refund_template_version,
                 i.order_id, i.amount_minor AS capture_amount_minor, i.status AS payment_status,
                 i.version AS capture_version, i.refunded_minor, i.reserved_refund_minor,
                 i.refunds_held,
@@ -1002,30 +1012,38 @@ async fn load_refund_context_in_tx(
     let cap_tv: Option<i32> = row.try_get("template_version")?;
     let cap_event_id = EconomicEventId::new(to_domain_uuid(cap_event_uuid.unwrap_or(attempt_uuid)));
 
-    let capture = RefundCapture::from_committed(
-        CreditClaim {
-            namespace: EvidenceNamespace {
-                provider: provider_key,
-                account_ref,
-                mode: ctx.mode(),
-            },
-            provider_credit_id: provider_tx_id,
-            payment: PaymentIdentity {
-                tenant: *ctx,
-                order_id: OrderId::new(to_domain_uuid(order_uuid)),
-                attempt_id: AttemptId::new(to_domain_uuid(attempt_uuid)),
-                operation_id: OperationId::new(to_domain_uuid(payment_op_uuid)),
-                order_reference: row.try_get("merchant_reference")?,
-                beneficiary: cfg.beneficiary.clone(),
-            },
-            amount: cap_money,
-        },
-        EconomicEventIdentity {
-            event_id: cap_event_id,
-            tenant_id: ctx.tenant_id(),
+    let cap_claim = CreditClaim {
+        namespace: EvidenceNamespace {
+            provider: provider_key,
+            account_ref,
             mode: ctx.mode(),
-            kind: EconomicEventKind::PaymentCaptured,
-            template_version: u32::try_from(cap_tv.unwrap_or(1)).unwrap_or(1),
+        },
+        provider_credit_id: provider_tx_id,
+        payment: PaymentIdentity {
+            tenant: *ctx,
+            order_id: OrderId::new(to_domain_uuid(order_uuid)),
+            attempt_id: AttemptId::new(to_domain_uuid(attempt_uuid)),
+            operation_id: OperationId::new(to_domain_uuid(payment_op_uuid)),
+            order_reference: row.try_get("merchant_reference")?,
+            beneficiary: cfg.beneficiary.clone(),
+        },
+        amount: cap_money,
+    };
+    let cap_event = EconomicEventIdentity {
+        event_id: cap_event_id,
+        tenant_id: ctx.tenant_id(),
+        mode: ctx.mode(),
+        kind: EconomicEventKind::PaymentCaptured,
+        template_version: u32::try_from(cap_tv.unwrap_or(1)).unwrap_or(1),
+    };
+    let capture = RefundCapture::from_committed(
+        &cap_claim,
+        CreditBinding {
+            key: CreditKey {
+                namespace: &cap_claim.namespace,
+                provider_credit_id: &cap_claim.provider_credit_id,
+            },
+            event: cap_event,
         },
         if provider_payment_ref.trim().is_empty() {
             "sandbox-pay-ref".to_owned()
@@ -1039,8 +1057,10 @@ async fn load_refund_context_in_tx(
     let operation_id = OperationId::new(to_domain_uuid(op_uuid));
     let ref_money = Money::new(refund_amount_minor, Currency::Inr)
         .map_err(|e| DbError::InvalidState(e.to_string()))?;
+    let ref_event_uuid: Option<Uuid> = row.try_get("refund_event_id")?;
+    let ref_tv: i32 = row.try_get("refund_template_version")?;
 
-    let operation = RefundOperation::from_reserved(
+    let operation = RefundOperation::from_stored(
         capture.clone(),
         RefundRequest {
             tenant: *ctx,
@@ -1048,10 +1068,11 @@ async fn load_refund_context_in_tx(
             refund_id,
             operation_id,
             amount: ref_money,
-            template_version: 1,
+            template_version: u32::try_from(ref_tv).unwrap_or(1),
         },
         cfg.source.clone(),
         cfg.key_id.clone(),
+        EconomicEventId::new(to_domain_uuid(ref_event_uuid.unwrap_or(refund_uuid))),
     )
     .map_err(|e| DbError::InvalidState(format!("invalid refund operation: {e:?}")))?;
 
@@ -1063,6 +1084,13 @@ async fn load_refund_context_in_tx(
     )
     .unwrap_or(0);
     let last_inquiry_sec: Option<i64> = row.try_get("last_inquiry_sec")?;
+    let send_started: bool = row.try_get("send_started")?;
+    let send_marker_uuid: Option<Uuid> = row.try_get("send_marker")?;
+    let send_marker = match send_marker_uuid {
+        Some(m) => RefundSendMarker::Recorded(to_domain_uuid(m)),
+        None if send_started => RefundSendMarker::LegacyStarted,
+        None => RefundSendMarker::Unsent,
+    };
 
     Ok(RefundOrchestrationContext {
         job_id,
@@ -1078,7 +1106,7 @@ async fn load_refund_context_in_tx(
                 generation,
             },
             expires_at: lease_expires_sec,
-            send_started: row.try_get("send_started")?,
+            send_marker,
         },
         lease_owner: row
             .try_get::<Option<String>, _>("lease_owner")?
@@ -1091,6 +1119,7 @@ async fn load_refund_context_in_tx(
         capture_version: u64::try_from(row.try_get::<i64, _>("capture_version")?.max(0))
             .unwrap_or(0),
         refunds_held: row.try_get("refunds_held")?,
+        finality_held: row.try_get("finality_held")?,
         refund_status: parse_refund_status(&row.try_get::<String, _>("refund_status")?)?,
         refund_version: u64::try_from(row.try_get::<i64, _>("refund_version")?.max(0)).unwrap_or(0),
         reservation: Money::new(refund_reserved_minor, Currency::Inr)

@@ -121,11 +121,21 @@ where
         let kind = orch.lease.fence.job.kind;
         match kind {
             RefundJobKind::Submit => {
+                let mut marker_bytes = *orch.job_id.as_bytes();
+                let gen_bytes = orch.lease.fence.generation.get().to_le_bytes();
+                for (i, byte) in gen_bytes.iter().enumerate() {
+                    marker_bytes[i] ^= byte;
+                }
+                marker_bytes[6] = (marker_bytes[6] & 0x0f) | 0x40;
+                marker_bytes[8] = (marker_bytes[8] & 0x3f) | 0x80;
+                let send_marker = domain::Uuid::from_bytes(marker_bytes);
+
                 match begin_refund_submission(
                     orch.view(),
                     orch.lease.fence,
                     orch.lease,
                     orch.now_sec,
+                    send_marker,
                 )
                 .map_err(map_refund_err)?
                 {

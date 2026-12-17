@@ -418,8 +418,14 @@ async fn v1_refund_domain_worker_multi_provider_fallback_and_adversarial_faults(
         .expect("claim1")
         .expect("job");
     let domain::payment::refund::RefundSubmission::Send { before_send, .. } =
-        begin_refund_submission(stale.view(), stale.lease.fence, stale.lease, stale.now_sec)
-            .expect("sub")
+        begin_refund_submission(
+            stale.view(),
+            stale.lease.fence,
+            stale.lease,
+            stale.now_sec,
+            domain::Uuid::from_bytes([0xabu8; 16]),
+        )
+        .expect("sub")
     else {
         panic!("expected Send");
     };
@@ -644,8 +650,14 @@ async fn v1_refund_domain_worker_multi_provider_fallback_and_adversarial_faults(
         .expect("claim")
         .expect("job");
     let domain::payment::refund::RefundSubmission::Send { before_send, .. } =
-        begin_refund_submission(c_sub.view(), c_sub.lease.fence, c_sub.lease, c_sub.now_sec)
-            .expect("sub")
+        begin_refund_submission(
+            c_sub.view(),
+            c_sub.lease.fence,
+            c_sub.lease,
+            c_sub.now_sec,
+            domain::Uuid::from_bytes([0xcdu8; 16]),
+        )
+        .expect("sub")
     else {
         panic!("expected Send");
     };
