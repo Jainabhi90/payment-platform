@@ -12,12 +12,25 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 name = "api"
 version = "0.1.0"
 dependencies = [
+ "application",
  "axum",
+ "contracts",
+ "database",
+ "domain",
  "reqwest",
  "serde",
  "sqlx",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "application"
+version = "0.1.0"
+dependencies = [
+ "contracts",
+ "database",
+ "domain",
 ]
 
 [[package]]
@@ -181,6 +194,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
+name = "contracts"
+version = "0.1.0"
+dependencies = [
+ "domain",
+ "serde",
+]
+
+[[package]]
 name = "cpufeatures"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -238,6 +259,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "database"
+version = "0.1.0"
+dependencies = [
+ "contracts",
+ "domain",
+ "sqlx",
+]
+
+[[package]]
 name = "digest"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -258,6 +288,10 @@ dependencies = [
  "quote",
  "syn 3.0.10",
 ]
+
+[[package]]
+name = "domain"
+version = "0.1.0"
 
 [[package]]
 name = "dotenvy"
@@ -1994,6 +2028,19 @@ name = "windows_x86_64_msvc"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
+
+[[package]]
+name = "worker"
+version = "0.1.0"
+dependencies = [
+ "contracts",
+ "database",
+ "domain",
+ "serde",
+ "sqlx",
+ "tokio",
+ "tracing",
+]
 
 [[package]]
 name = "writeable"

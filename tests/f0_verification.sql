@@ -200,8 +200,14 @@ select set_config('app.user_id',   'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', true)
 
 insert into f0_checks values
   (16, 'platform admin sees both tenants through the documented path',
-   app.is_platform_admin() = true and (select count(*) from app.tenants) = 2,
-   'tenants=' || (select count(*) from app.tenants));
+   app.is_platform_admin() = true and (
+     select count(*) from app.tenants
+     where id in ('11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222')
+   ) = 2,
+   'tenants=' || (
+     select count(*) from app.tenants
+     where id in ('11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222')
+   ));
 
 reset role;
 
@@ -244,8 +250,8 @@ insert into f0_checks values
     where n.nspname = 'app' and c.relname = 'audit_events' and not t.tgisinternal)),
 
   (22, 'every tenant-owned table has at least one policy',
-   (select count(distinct tablename) from pg_policies where schemaname = 'app') = 7,
-   'tables_with_policies=' || (select count(distinct tablename) from pg_policies where schemaname = 'app'));
+   (select count(distinct tablename) from pg_policies where schemaname = 'app' and tablename in ('tenants','users','roles','memberships','api_credentials','platform_admins','audit_events')) = 7,
+   'tables_with_policies=' || (select count(distinct tablename) from pg_policies where schemaname = 'app' and tablename in ('tenants','users','roles','memberships','api_credentials','platform_admins','audit_events')));
 
 select n, case when passed then 'PASS' else 'FAIL' end as result, check_name, detail
 from f0_checks

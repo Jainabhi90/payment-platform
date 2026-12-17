@@ -37,8 +37,11 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Run tests
-        run: cargo test --workspace --locked
+      - name: Run unit and contract tests
+        run: |
+          cargo test --workspace --locked --lib
+          cargo test -p domain --test domain_contracts --locked
+          cargo test -p contracts --test contracts_roundtrip --locked
 
       - name: Build workspace
         run: cargo build --workspace --locked
@@ -116,19 +119,16 @@ jobs:
             GRANT USAGE ON SCHEMA public TO fakebank_app;
           SQL
 
-      - name: Apply canonical gateway and fake-bank migrations
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: 1.100.1
+
+      - name: Apply canonical gateway and fake-bank migrations via SQLx
         env:
-          PGPASSWORD_GW: ci_gateway_admin_pw
-          PGPASSWORD_FB: ci_fb_mig_pw
-        run: |
-          for f in migrations/gateway/000*.sql; do
-            echo "Applying $f"
-            PGPASSWORD="$PGPASSWORD_GW" psql -h 127.0.0.1 -p 15432 -U gateway_admin -d gateway_sandbox -v ON_ERROR_STOP=1 -f "$f"
-          done
-          for f in migrations/fake-bank/*.sql; do
-            echo "Applying $f"
-            PGPASSWORD="$PGPASSWORD_FB" psql -h 127.0.0.1 -p 15433 -U fakebank_migrator -d fake_bank_sandbox -v ON_ERROR_STOP=1 -f "$f"
-          done
+          GATEWAY_MIGRATION_URL: postgres://gateway_admin:ci_gateway_admin_pw@127.0.0.1:15432/gateway_sandbox
+          FAKE_BANK_MIGRATION_URL: postgres://fakebank_migrator:ci_fb_mig_pw@127.0.0.1:15433/fake_bank_sandbox
+        run: cargo run -p worker --example migrate --locked
 
       - name: Run 22-check F0 verification suite (tests/f0_verification.sql)
         env:
@@ -144,14 +144,10 @@ jobs:
           FAKE_BANK_DATABASE_URL: postgres://fakebank_app:ci_fb_app_pw@127.0.0.1:15433/fake_bank_sandbox
         run: bash scripts/verify-f0-db.sh
 
-      - name: Install Rust toolchain for PgPool isolation test
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
-        with:
-          toolchain: 1.100.1
-
-      - name: Run Rust PgPool tenant isolation test
+      - name: Run Rust PostgreSQL integration tests
         env:
           DATABASE_URL: postgres://gateway_app:ci_gw_app_pw@127.0.0.1:15432/gateway_sandbox
+          REQUIRE_DB_TESTS: "1"
         run: cargo test --workspace --locked
 
   # Pending post-F0 jobs (not enabled until actual packages/infra exist):

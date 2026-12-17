@@ -1,0 +1,83 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EventType {
+    #[serde(rename = "payment.processing")]
+    PaymentProcessing,
+    #[serde(rename = "payment.paid")]
+    PaymentPaid,
+    #[serde(rename = "payment.failed")]
+    PaymentFailed,
+    #[serde(rename = "payment.review_opened")]
+    PaymentReviewOpened,
+    #[serde(rename = "refund.updated")]
+    RefundUpdated,
+    #[serde(rename = "settlement.updated")]
+    SettlementUpdated,
+    #[serde(rename = "recon.case_updated")]
+    ReconCaseUpdated,
+}
+
+impl From<domain::payment::orchestration::PaymentNotice> for EventType {
+    fn from(notice: domain::payment::orchestration::PaymentNotice) -> Self {
+        use domain::payment::orchestration::PaymentNotice;
+        match notice {
+            PaymentNotice::Processing => Self::PaymentProcessing,
+            PaymentNotice::Paid => Self::PaymentPaid,
+            PaymentNotice::Failed => Self::PaymentFailed,
+            PaymentNotice::ReviewOpened => Self::PaymentReviewOpened,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModeDto {
+    Test,
+    Live,
+}
+
+impl From<domain::EnvironmentMode> for ModeDto {
+    fn from(mode: domain::EnvironmentMode) -> Self {
+        match mode {
+            domain::EnvironmentMode::Test => Self::Test,
+            domain::EnvironmentMode::Live => Self::Live,
+        }
+    }
+}
+
+/// Canonical outbox/webhook event envelope (`docs/event-contracts.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventEnvelope<T> {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub event_type: EventType,
+    pub schema_version: String,
+    pub mode: ModeDto,
+    pub tenant_id: String,
+    pub occurred_at: String,
+    pub aggregate_id: String,
+    pub aggregate_version: u64,
+    pub data: T,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaymentEventData {
+    pub order_id: String,
+    pub amount_minor: String,
+    pub currency: String,
+    pub status: String,
+    pub settlement_status: String,
+}
+
+/// Export manifest contract DTO for committed fact exports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportManifestDto {
+    pub manifest_id: String,
+    pub tenant_id: String,
+    pub mode: ModeDto,
+    pub schema_version: String,
+    pub exported_at: String,
+    pub row_count: u64,
+    pub sha256: String,
+}

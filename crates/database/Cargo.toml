@@ -1,0 +1,11 @@
+[package]
+name = "database"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+contracts.workspace = true
+domain.workspace = true
+sqlx.workspace = true

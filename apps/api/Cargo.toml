@@ -6,7 +6,11 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+application.workspace = true
 axum.workspace = true
+contracts.workspace = true
+database.workspace = true
+domain.workspace = true
 serde.workspace = true
 tokio.workspace = true
 tracing.workspace = true
