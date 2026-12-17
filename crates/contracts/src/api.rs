@@ -96,3 +96,45 @@ pub fn serialize_attempt_json(a: &AttemptResponse) -> String {
         json_escape(&a.created_at),
     )
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateRefundRequest {
+    pub amount_minor: String,
+    pub currency: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefundResponse {
+    pub id: String,
+    pub intent_id: String,
+    pub attempt_id: String,
+    pub operation_id: String,
+    pub tenant_id: String,
+    pub mode: String,
+    pub provider_key: String,
+    pub amount_minor: String,
+    pub currency: String,
+    pub status: String,
+    pub reason: String,
+    pub created_at: String,
+}
+
+pub fn serialize_refund_json(r: &RefundResponse) -> String {
+    format!(
+        "{{\"id\":{},\"intent_id\":{},\"attempt_id\":{},\"operation_id\":{},\"tenant_id\":{},\"mode\":{},\"provider_key\":{},\"amount_minor\":{},\"currency\":{},\"status\":{},\"reason\":{},\"created_at\":{}}}",
+        json_escape(&r.id),
+        json_escape(&r.intent_id),
+        json_escape(&r.attempt_id),
+        json_escape(&r.operation_id),
+        json_escape(&r.tenant_id),
+        json_escape(&r.mode),
+        json_escape(&r.provider_key),
+        json_escape(&r.amount_minor),
+        json_escape(&r.currency),
+        json_escape(&r.status),
+        json_escape(&r.reason),
+        json_escape(&r.created_at),
+    )
+}

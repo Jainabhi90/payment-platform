@@ -17,6 +17,8 @@ use sqlx::{PgPool, Postgres, Row, Transaction};
 
 pub mod orchestration;
 pub use orchestration::*;
+pub mod refunds;
+pub use refunds::*;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DbError {
@@ -350,6 +352,36 @@ impl PaymentRepository {
             return Err(DbError::OperationInProgress);
         }
 
+        // Select highest-priority eligible sandbox provider if configured; preserve V0 default otherwise.
+        let selected = sqlx::query(
+            "SELECT provider_key, account_ref, fee_minor
+             FROM app.sandbox_providers
+             WHERE enabled = true AND health <> 'UNAVAILABLE' AND $1 = ANY(supported_rails)
+             ORDER BY (CASE WHEN health = 'HEALTHY' THEN 0 ELSE 1 END), priority ASC, fee_minor ASC, provider_key ASC, account_ref ASC
+             LIMIT 1",
+        )
+        .bind(rail.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let (chosen_provider, chosen_account_ref, chosen_fee_minor, policy_ver, sel_reason) =
+            match selected {
+                Some(r) => (
+                    r.try_get::<String, _>("provider_key")?,
+                    r.try_get::<String, _>("account_ref")?,
+                    r.try_get::<i64, _>("fee_minor")?,
+                    "v1-sandbox-ranked",
+                    "v1_multi_provider_ranked",
+                ),
+                None => (
+                    provider_key.to_owned(),
+                    "acct_01".to_owned(),
+                    0_i64,
+                    "v0-static-1",
+                    "v0_single_eligible_provider",
+                ),
+            };
+
         let attempt_row = sqlx::query(
             "INSERT INTO app.payment_attempts (tenant_id, mode, intent_id, operation_id, rail, provider_key, status)
              VALUES ($1, $2::app.environment_mode, $3, gen_random_uuid(), $4, $5, 'CREATED')
@@ -359,7 +391,7 @@ impl PaymentRepository {
         .bind(ctx.mode().as_str())
         .bind(intent_uuid)
         .bind(rail.as_str())
-        .bind(provider_key)
+        .bind(&chosen_provider)
         .fetch_one(&mut *tx)
         .await?;
 
@@ -369,14 +401,18 @@ impl PaymentRepository {
 
         sqlx::query(
             "INSERT INTO app.attempt_route_snapshots
-             (attempt_id, tenant_id, mode, policy_version, selected_provider, candidate_providers, selection_reason)
-             VALUES ($1, $2, $3::app.environment_mode, 'v0-static-1', $4, $5, 'v0_single_eligible_provider')",
+             (attempt_id, tenant_id, mode, policy_version, selected_provider, selected_account_ref, fee_minor, candidate_providers, selection_reason)
+             VALUES ($1, $2, $3::app.environment_mode, $4, $5, $6, $7, $8, $9)",
         )
         .bind(attempt_id)
         .bind(tenant_uuid)
         .bind(ctx.mode().as_str())
-        .bind(provider_key)
-        .bind(format!("[\"{provider_key}\"]"))
+        .bind(policy_ver)
+        .bind(&chosen_provider)
+        .bind(&chosen_account_ref)
+        .bind(chosen_fee_minor)
+        .bind(format!("[\"{chosen_provider}\"]"))
+        .bind(sel_reason)
         .execute(&mut *tx)
         .await?;
 

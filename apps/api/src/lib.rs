@@ -7,7 +7,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use contracts::{CreateAttemptRequest, CreateOrderRequest, ErrorEnvelope};
+use contracts::{CreateAttemptRequest, CreateOrderRequest, CreateRefundRequest, ErrorEnvelope};
 use domain::TenantContext;
 use serde::Serialize;
 
@@ -47,6 +47,8 @@ where
         .route("/v1/orders/{id}", get(get_order::<A>))
         .route("/v1/payments/{id}/attempts", post(prepare_attempt::<A>))
         .route("/v1/payments/{id}", get(get_payment::<A>))
+        .route("/v1/payments/{id}/refunds", post(create_refund::<A>))
+        .route("/v1/refunds/{id}", get(get_refund::<A>))
         .with_state(state)
 }
 
@@ -145,6 +147,53 @@ async fn get_payment<A: AuthResolver>(
         Err(err) => return app_error_response(err, &req_id),
     };
     match state.service.get_payment(&ctx, &intent_id).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => app_error_response(err, &req_id),
+    }
+}
+
+async fn create_refund<A: AuthResolver>(
+    State(state): State<ApiState<A>>,
+    headers: HeaderMap,
+    Path(intent_id): Path<String>,
+    Json(req): Json<CreateRefundRequest>,
+) -> Response {
+    let req_id = extract_request_id(&headers);
+    let ctx = match authenticate(&*state.auth, &headers).await {
+        Ok(c) => c,
+        Err(err) => return app_error_response(err, &req_id),
+    };
+    let idempotency_key = headers
+        .get("Idempotency-Key")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+
+    match state
+        .service
+        .create_refund(&ctx, &intent_id, idempotency_key, &req)
+        .await
+    {
+        Ok(outcome) => (
+            StatusCode::CREATED,
+            [(CONTENT_TYPE, "application/json")],
+            outcome.raw_json,
+        )
+            .into_response(),
+        Err(err) => app_error_response(err, &req_id),
+    }
+}
+
+async fn get_refund<A: AuthResolver>(
+    State(state): State<ApiState<A>>,
+    headers: HeaderMap,
+    Path(refund_id): Path<String>,
+) -> Response {
+    let req_id = extract_request_id(&headers);
+    let ctx = match authenticate(&*state.auth, &headers).await {
+        Ok(c) => c,
+        Err(err) => return app_error_response(err, &req_id),
+    };
+    match state.service.get_refund(&ctx, &refund_id).await {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
         Err(err) => app_error_response(err, &req_id),
     }

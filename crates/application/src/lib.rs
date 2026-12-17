@@ -2,7 +2,8 @@ use core::fmt;
 use core::future::Future;
 
 use contracts::{
-    CreateAttemptRequest, CreateOrderRequest, ErrorCode, ErrorEnvelope, FieldError, OrderResponse,
+    CreateAttemptRequest, CreateOrderRequest, CreateRefundRequest, ErrorCode, ErrorEnvelope,
+    FieldError, OrderResponse, RefundResponse,
 };
 use database::{DbError, IdempotentResult, PaymentRepository};
 use domain::{Currency, Money, TenantContext};
@@ -242,6 +243,87 @@ impl PaymentCoreService {
     ) -> Result<OrderResponse, AppError> {
         self.repo
             .get_payment(ctx, intent_id)
+            .await
+            .map_err(AppError::from)
+    }
+
+    pub async fn create_refund(
+        &self,
+        ctx: &TenantContext,
+        intent_id: &str,
+        idempotency_key: &str,
+        req: &CreateRefundRequest,
+    ) -> Result<IdempotentResult, AppError> {
+        validate_idempotency_key(idempotency_key)?;
+        let currency = req
+            .currency
+            .parse::<Currency>()
+            .map_err(|e| AppError::Validation {
+                message: e.to_string(),
+                fields: vec![FieldError {
+                    field: "currency".to_owned(),
+                    message: e.to_string(),
+                }],
+            })?;
+        let amount = Money::from_digit_str(&req.amount_minor, currency).map_err(|e| {
+            AppError::Validation {
+                message: e.to_string(),
+                fields: vec![FieldError {
+                    field: "amount_minor".to_owned(),
+                    message: e.to_string(),
+                }],
+            }
+        })?;
+        if amount.amount_minor() == 0 {
+            return Err(AppError::Validation {
+                message: "amount_minor must be positive".to_owned(),
+                fields: vec![FieldError {
+                    field: "amount_minor".to_owned(),
+                    message: "must be greater than 0".to_owned(),
+                }],
+            });
+        }
+        let reason = req.reason.as_deref().unwrap_or("").trim();
+        if reason.len() > 256 {
+            return Err(AppError::Validation {
+                message: "reason must be at most 256 characters".to_owned(),
+                fields: vec![FieldError {
+                    field: "reason".to_owned(),
+                    message: "exceeds 256 characters".to_owned(),
+                }],
+            });
+        }
+        let canonical = format!(
+            "refund|{}|{}|{}|{}|{}",
+            intent_id,
+            amount.to_digit_string(),
+            currency.code(),
+            reason.len(),
+            reason
+        );
+        let req_hash = canonical_sha256_digest(&canonical);
+
+        self.repo
+            .create_refund(
+                ctx,
+                intent_id,
+                idempotency_key,
+                &req_hash,
+                amount,
+                reason,
+                1,
+            )
+            .await
+            .map_err(AppError::from)
+    }
+
+    pub async fn get_refund(
+        &self,
+        ctx: &TenantContext,
+        refund_id: &str,
+    ) -> Result<RefundResponse, AppError> {
+        self.repo
+            .get_refund(ctx, refund_id)
             .await
             .map_err(AppError::from)
     }

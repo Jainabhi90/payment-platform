@@ -128,6 +128,56 @@ paths:
                 $ref: "#/components/schemas/AttemptResponse"
         "409":
           $ref: "#/components/responses/ErrorResponse"
+  /v1/payments/{id}/refunds:
+    post:
+      summary: Create an idempotent refund against a PAID payment intent
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            minLength: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateRefundRequest"
+      responses:
+        "201":
+          description: Refund requested and refundable balance reserved
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RefundResponse"
+        "409":
+          $ref: "#/components/responses/ErrorResponse"
+  /v1/refunds/{id}:
+    get:
+      summary: Fetch refund status
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Refund found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RefundResponse"
+        "404":
+          $ref: "#/components/responses/ErrorResponse"
 components:
   responses:
     ErrorResponse:
@@ -222,6 +272,54 @@ components:
         status:
           type: string
           enum: [CREATED, DISPATCHED, PENDING, UNKNOWN, FAILED, SUCCEEDED]
+        created_at:
+          type: string
+          format: date-time
+    CreateRefundRequest:
+      type: object
+      required: [amount_minor, currency]
+      properties:
+        amount_minor:
+          type: string
+          pattern: "^(0|[1-9][0-9]*)$"
+        currency:
+          $ref: "#/components/schemas/Currency"
+        reason:
+          type: string
+          maxLength: 256
+    RefundResponse:
+      type: object
+      required: [id, intent_id, attempt_id, operation_id, tenant_id, mode, provider_key, amount_minor, currency, status, reason, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        intent_id:
+          type: string
+          format: uuid
+        attempt_id:
+          type: string
+          format: uuid
+        operation_id:
+          type: string
+          format: uuid
+        tenant_id:
+          type: string
+          format: uuid
+        mode:
+          $ref: "#/components/schemas/EnvironmentMode"
+        provider_key:
+          type: string
+        amount_minor:
+          type: string
+          pattern: "^(0|[1-9][0-9]*)$"
+        currency:
+          $ref: "#/components/schemas/Currency"
+        status:
+          type: string
+          enum: [REQUESTED, SUBMITTING, PENDING, UNKNOWN, SUCCEEDED, FAILED, REJECTED]
+        reason:
+          type: string
         created_at:
           type: string
           format: date-time
