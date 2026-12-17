@@ -181,8 +181,22 @@ pub fn select_route(
     candidates: &[ProviderCandidate],
     now: u64,
 ) -> Result<RouteDecision, RouteError> {
+    select_route_from(request, policy, history, candidates.iter(), now)
+}
+
+pub(super) fn select_route_from<'a>(
+    request: RouteRequest,
+    policy: &RoutePolicy,
+    history: RouteHistory<'_>,
+    candidates: impl IntoIterator<Item = &'a ProviderCandidate>,
+    now: u64,
+) -> Result<RouteDecision, RouteError> {
     if policy.version.trim().is_empty() {
         return Err(RouteError::InvalidPolicy);
+    }
+
+    if request.attempt_id.as_uuid().is_nil() || request.operation_id.as_uuid().is_nil() {
+        return Err(RouteError::StartBlocked);
     }
 
     let prior = history.prior.iter().map(|attempt| attempt.status);
@@ -190,7 +204,7 @@ pub fn select_route(
         || history.prior.iter().any(|attempt| {
             attempt.attempt_id == request.attempt_id
                 || attempt.operation_id == request.operation_id
-                || attempt.provider_key.trim().is_empty()
+                || !canonical_identity(attempt.provider_key)
         })
     {
         return Err(RouteError::StartBlocked);
@@ -204,7 +218,7 @@ pub fn select_route(
     let mut seen = BTreeSet::new();
     let mut ranked = Vec::new();
     for candidate in candidates
-        .iter()
+        .into_iter()
         .filter(|candidate| eligible(candidate, request, policy, now))
     {
         let key = &candidate.capabilities.provider_key;
@@ -260,8 +274,8 @@ fn eligible(
     candidate.enabled
         && candidate.tenant == request.tenant
         && request.tenant.is_test()
-        && !capabilities.provider_key.trim().is_empty()
-        && !candidate.account_ref.trim().is_empty()
+        && canonical_identity(&capabilities.provider_key)
+        && canonical_identity(&candidate.account_ref)
         && !candidate.fee_schedule_version.trim().is_empty()
         && candidate.payment_methods.contains(&request.method)
         && capabilities.supports_authenticated_inquiry
@@ -276,4 +290,8 @@ fn eligible(
         && now
             .checked_sub(candidate.health_observed_at)
             .is_some_and(|age| age <= policy.max_health_age)
+}
+
+pub(super) fn canonical_identity(value: &str) -> bool {
+    !value.is_empty() && value == value.trim()
 }

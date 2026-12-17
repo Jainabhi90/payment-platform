@@ -703,7 +703,8 @@ async fn load_orchestration_context_in_tx(
                 i.fulfill_late, i.collection_held,
                 o.merchant_reference, o.status AS order_status,
                 floor(extract(epoch from o.expires_at))::bigint AS order_expires_sec,
-                rs.policy_version, floor(extract(epoch from rs.frozen_at))::bigint AS frozen_sec
+                rs.policy_version, rs.selected_account_ref, rs.fee_minor,
+                floor(extract(epoch from rs.frozen_at))::bigint AS frozen_sec
          FROM app.payment_jobs j
          JOIN app.payment_attempts a ON a.id = j.attempt_id
          JOIN app.payment_intents i ON i.id = a.intent_id
@@ -770,6 +771,8 @@ async fn load_orchestration_context_in_tx(
     let order_id = OrderId::new(to_domain_uuid(order_uuid));
     let provider_key: String = row.try_get("provider_key")?;
     let policy_version: Option<String> = row.try_get("policy_version")?;
+    let selected_account_ref: Option<String> = row.try_get("selected_account_ref")?;
+    let fee_minor: Option<i64> = row.try_get("fee_minor")?;
     let frozen_sec: Option<i64> = row.try_get("frozen_sec")?;
 
     let route = RouteDecision::from_persisted(
@@ -789,11 +792,12 @@ async fn load_orchestration_context_in_tx(
         u64::try_from(frozen_sec.unwrap_or(0).max(0)).unwrap_or(0),
         RankedCandidate {
             provider_key,
-            account_ref: cfg.account_ref.clone(),
+            account_ref: selected_account_ref.unwrap_or_else(|| cfg.account_ref.clone()),
             priority: 1,
             health: Health::Healthy,
             health_observed_at: 0,
-            fee: Money::new(0, Currency::Inr).map_err(|e| DbError::InvalidState(e.to_string()))?,
+            fee: Money::new(fee_minor.unwrap_or(0), Currency::Inr)
+                .map_err(|e| DbError::InvalidState(e.to_string()))?,
             fee_schedule_version: "v1".to_owned(),
             idempotent_initiation: true,
         },

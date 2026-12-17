@@ -150,6 +150,16 @@ impl InquiryBackoff {
         ) {
             return D::Stop;
         }
+        self.schedule_unresolved(completed, last_completed_at, now)
+    }
+
+    pub(super) fn schedule_unresolved(
+        self,
+        completed: u32,
+        last_completed_at: Option<u64>,
+        now: u64,
+    ) -> InquirySchedule {
+        use InquirySchedule as D;
         if completed >= self.max_inquiries {
             return D::Escalate;
         }

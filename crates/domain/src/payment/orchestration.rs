@@ -5,8 +5,8 @@ pub use commands::*;
 
 use crate::{
     AttemptId, AttemptStatus as A, EconomicEventIdentity, InitiatePaymentCmd, InquirePaymentQuery,
-    IntentId, IntentStatus as I, Money, NormalizedOutcome, NormalizedProviderResponse, OrderId,
-    OrderStatus, TenantContext,
+    IntentId, IntentStatus as I, Money, NormalizedOutcome, NormalizedProviderResponse, OperationId,
+    OrderId, OrderStatus, TenantContext,
 };
 
 use super::{
@@ -19,7 +19,7 @@ use super::{
     },
     routing::{
         ProviderCandidate, RouteDecision, RouteError, RouteHistory, RoutePolicy, RouteRequest,
-        select_route,
+        canonical_identity, select_route_from,
     },
     transition_attempt, transition_intent, transition_order,
 };
@@ -78,7 +78,11 @@ impl PaymentOperation {
             return Err(OrchestrationError::InvalidInitiation);
         }
         let request = route.request();
-        if !request.tenant.is_test() || request.amount.is_zero() {
+        if !request.tenant.is_test()
+            || request.amount.is_zero()
+            || !canonical_identity(&route.chosen().provider_key)
+            || !canonical_identity(&route.chosen().account_ref)
+        {
             return Err(OrchestrationError::ScopeMismatch);
         }
         let expected = route.expected_inquiry(
@@ -167,6 +171,17 @@ pub fn reserve_payment(
     candidates: &[ProviderCandidate],
     now: u64,
 ) -> Result<Reservation, OrchestrationError> {
+    let (version, route) = plan_route(target, request, policy, candidates.iter(), now)?;
+    reservation_from_route(target.intent_id, version, route, details)
+}
+
+fn plan_route<'a>(
+    target: ReservationTarget<'_>,
+    request: RouteRequest,
+    policy: &RoutePolicy,
+    candidates: impl IntoIterator<Item = &'a ProviderCandidate>,
+    now: u64,
+) -> Result<(VersionStep, RouteDecision), OrchestrationError> {
     if target.tenant != request.tenant
         || target.order_id != request.order_id
         || target.amount != request.amount
@@ -177,9 +192,18 @@ pub fn reserve_payment(
         return Err(OrchestrationError::CollectionHeld);
     }
     let version = version_step(target.version)?;
-    let route = select_route(request, policy, target.history, candidates, now)
+    let route = select_route_from(request, policy, target.history, candidates, now)
         .map_err(OrchestrationError::Route)?;
-    let operation = PaymentOperation::from_frozen(target.intent_id, route, details)?;
+    Ok((version, route))
+}
+
+fn reservation_from_route(
+    intent_id: IntentId,
+    version: VersionStep,
+    route: RouteDecision,
+    details: InitiationDetails,
+) -> Result<Reservation, OrchestrationError> {
+    let operation = PaymentOperation::from_frozen(intent_id, route, details)?;
     Ok(Reservation {
         job: operation.job(JobKind::Initiate),
         outbox: operation.outbox(version.next, PaymentNotice::Processing),
@@ -188,6 +212,118 @@ pub fn reserve_payment(
         intent: I::Processing,
         attempt: A::Created,
     })
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PaymentProvider<'a> {
+    pub candidate: &'a ProviderCandidate,
+    pub inquiry_source: &'a str,
+    pub inquiry_key_id: &'a str,
+}
+
+/// Read the proof recorded by the same transaction that retired the attempt.
+/// There is no equivalent proof for transport errors, pending or UNKNOWN.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetiredPaymentAttempt {
+    pub tenant: TenantContext,
+    pub intent_id: IntentId,
+    pub order_id: OrderId,
+    pub attempt_id: AttemptId,
+    pub operation_id: OperationId,
+    pub provider_key: String,
+    pub proof: FailureProof,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MultiProviderTarget<'a> {
+    pub reservation: ReservationTarget<'a>,
+    pub retirements: &'a [RetiredPaymentAttempt],
+}
+
+#[derive(Debug)]
+pub struct PaymentInitiation {
+    pub order_reference: String,
+    pub beneficiary: String,
+    pub timeout_ms: u64,
+}
+
+/// V1 entry point. Read complete attempt history and retirement proofs under the intent lock.
+/// Client idempotency is resolved in persistence. The returned provider key is specific to the
+/// new operation and remains identical on every send of that operation.
+pub fn reserve_multi_provider_payment(
+    target: MultiProviderTarget<'_>,
+    request: RouteRequest,
+    details: PaymentInitiation,
+    policy: &RoutePolicy,
+    providers: &[PaymentProvider<'_>],
+    now: u64,
+) -> Result<Reservation, OrchestrationError> {
+    let snapshot = target.reservation;
+    if target.retirements.len() != snapshot.history.prior.len()
+        || snapshot.history.prior.iter().any(|prior| {
+            let mut matching = target.retirements.iter().filter(|record| {
+                record.tenant == snapshot.tenant
+                    && record.order_id == snapshot.order_id
+                    && record.intent_id == snapshot.intent_id
+                    && record.attempt_id == prior.attempt_id
+                    && record.operation_id == prior.operation_id
+                    && record.provider_key == prior.provider_key
+            });
+            matching.next().is_none()
+                || matching.next().is_some()
+                || snapshot
+                    .history
+                    .prior
+                    .iter()
+                    .filter(|other| {
+                        other.attempt_id == prior.attempt_id
+                            || other.operation_id == prior.operation_id
+                    })
+                    .count()
+                    != 1
+        })
+    {
+        return Err(OrchestrationError::Route(RouteError::StartBlocked));
+    }
+    let configured = || {
+        providers.iter().filter(|provider| {
+            !provider.inquiry_source.trim().is_empty() && !provider.inquiry_key_id.trim().is_empty()
+        })
+    };
+    let (version, route) = plan_route(
+        snapshot,
+        request,
+        policy,
+        configured().map(|p| p.candidate),
+        now,
+    )?;
+    // Match the exact eligible account by candidate identity. If configuration contains a second
+    // authority for the selected tenant/provider/account, fail closed instead of picking by order.
+    let mut authorities = configured().filter(|p| {
+        p.candidate.tenant == request.tenant
+            && p.candidate.enabled
+            && p.candidate.capabilities.provider_key == route.chosen().provider_key
+            && p.candidate.account_ref == route.chosen().account_ref
+    });
+    let provider = authorities
+        .next()
+        .ok_or(OrchestrationError::InvalidInitiation)?;
+    if authorities.next().is_some() {
+        return Err(OrchestrationError::Route(RouteError::DuplicateProvider));
+    }
+    reservation_from_route(
+        snapshot.intent_id,
+        version,
+        route,
+        InitiationDetails {
+            order_reference: details.order_reference,
+            beneficiary: details.beneficiary,
+            source: provider.inquiry_source.into(),
+            key_id: provider.inquiry_key_id.into(),
+            idempotency_key: format!("op:{}", request.operation_id),
+            timeout_ms: details.timeout_ms,
+        },
+    )
 }
 
 /// Scoped aggregate and job-local inquiry progress loaded under the same transaction lock.
@@ -652,7 +788,7 @@ fn complete_call(
     Ok(ticket.fence)
 }
 
-fn version_step(expected: u64) -> Result<VersionStep, OrchestrationError> {
+pub(super) fn version_step(expected: u64) -> Result<VersionStep, OrchestrationError> {
     let next = expected
         .checked_add(1)
         .filter(|next| i64::try_from(*next).is_ok())

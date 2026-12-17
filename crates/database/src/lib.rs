@@ -17,6 +17,8 @@ use sqlx::{PgPool, Postgres, Row, Transaction};
 
 pub mod orchestration;
 pub use orchestration::*;
+pub mod refunds;
+pub use refunds::*;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DbError {
@@ -336,30 +338,213 @@ impl PaymentRepository {
             });
         }
 
-        let intent_row =
-            sqlx::query("SELECT status, version FROM app.payment_intents WHERE id = $1 FOR UPDATE")
-                .bind(intent_uuid)
-                .fetch_optional(&mut *tx)
-                .await?
-                .ok_or(DbError::NotFound)?;
+        let intent_row = sqlx::query(
+            "SELECT i.order_id, i.amount_minor, i.status, i.version,
+                    o.status AS order_status,
+                    floor(extract(epoch from o.expires_at))::bigint AS order_expires_sec,
+                    floor(extract(epoch from now()))::bigint AS now_sec
+             FROM app.payment_intents i
+             JOIN app.orders o ON o.id = i.order_id
+             WHERE i.id = $1
+             FOR UPDATE OF i",
+        )
+        .bind(intent_uuid)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(DbError::NotFound)?;
 
+        let order_uuid: Uuid = intent_row.try_get("order_id")?;
+        let amount_minor: i64 = intent_row.try_get("amount_minor")?;
         let current_status_str: String = intent_row.try_get("status")?;
         let current_version: i64 = intent_row.try_get("version")?;
+        let order_status_str: String = intent_row.try_get("order_status")?;
+        let order_expires_sec: i64 = intent_row.try_get("order_expires_sec")?;
+        let now_sec_i64: i64 = intent_row.try_get("now_sec")?;
         let current_status = parse_intent_status(&current_status_str)?;
         if !current_status.can_transition_to(IntentStatus::Processing) {
             return Err(DbError::OperationInProgress);
         }
 
+        // Pre-allocate attempt & operation IDs so Codex's `select_route` validates them.
+        let id_row = sqlx::query("SELECT gen_random_uuid() AS att_id, gen_random_uuid() AS op_id")
+            .fetch_one(&mut *tx)
+            .await?;
+        let pre_attempt_id: Uuid = id_row.try_get("att_id")?;
+        let pre_operation_id: Uuid = id_row.try_get("op_id")?;
+
+        // Load tenant-scoped sandbox providers; if configured, delegate ranking to Codex's `select_route`.
+        let sandbox_rows = sqlx::query(
+            "SELECT provider_key, account_ref, enabled, priority, health,
+                    floor(extract(epoch from health_observed_at))::bigint AS health_sec,
+                    fee_minor, fee_schedule_version, supports_refunds, supported_rails
+             FROM app.sandbox_providers",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let (
+            chosen_provider,
+            chosen_account_ref,
+            chosen_fee_minor,
+            policy_ver,
+            candidate_json,
+            sel_reason,
+        ) = if !sandbox_rows.is_empty() {
+            use domain::payment::OrderWindow;
+            use domain::payment::routing::{
+                Health, PaymentMethod, PriorRoute, ProviderCandidate, RouteHistory, RoutePolicy,
+                RouteRequest, TieBreak, select_route,
+            };
+            use domain::{AttemptId, OperationId, OrderId, OrderStatus, ProviderCapabilities};
+
+            let now_sec = u64::try_from(now_sec_i64.max(0)).unwrap_or(0);
+            let order_exp = u64::try_from(order_expires_sec.max(0)).unwrap_or(0);
+            let order_status = match order_status_str.as_str() {
+                "EXPIRED" => OrderStatus::Expired,
+                "CLOSED" => OrderStatus::Closed,
+                _ => OrderStatus::Open,
+            };
+            let method = match rail {
+                PaymentRail::UpiIntent => PaymentMethod::UpiIntent,
+                PaymentRail::UpiQr => PaymentMethod::UpiQr,
+            };
+            let money = Money::new(amount_minor, Currency::Inr)
+                .map_err(|e| DbError::InvalidState(e.to_string()))?;
+
+            let prior_rows = sqlx::query(
+                "SELECT id, operation_id, provider_key, status
+                     FROM app.payment_attempts
+                     WHERE intent_id = $1",
+            )
+            .bind(intent_uuid)
+            .fetch_all(&mut *tx)
+            .await?;
+            let mut prior_owned: Vec<(AttemptStatus, AttemptId, OperationId, String)> =
+                Vec::with_capacity(prior_rows.len());
+            for r in prior_rows {
+                prior_owned.push((
+                    parse_attempt_status(&r.try_get::<String, _>("status")?)?,
+                    AttemptId::from_bytes(*r.try_get::<Uuid, _>("id")?.as_bytes()),
+                    OperationId::from_bytes(*r.try_get::<Uuid, _>("operation_id")?.as_bytes()),
+                    r.try_get::<String, _>("provider_key")?,
+                ));
+            }
+            let prior_refs: Vec<PriorRoute<'_>> = prior_owned
+                .iter()
+                .map(|(st, aid, oid, pk)| PriorRoute {
+                    status: *st,
+                    attempt_id: *aid,
+                    operation_id: *oid,
+                    provider_key: pk.as_str(),
+                })
+                .collect();
+
+            let mut candidates = Vec::with_capacity(sandbox_rows.len());
+            for r in sandbox_rows {
+                let rails_raw: Vec<String> = r.try_get("supported_rails")?;
+                let mut pms = Vec::new();
+                for pm in rails_raw {
+                    if pm == "upi_intent" {
+                        pms.push(PaymentMethod::UpiIntent);
+                    } else if pm == "upi_qr" {
+                        pms.push(PaymentMethod::UpiQr);
+                    }
+                }
+                let health = match r.try_get::<String, _>("health")?.as_str() {
+                    "DEGRADED" => Health::Degraded,
+                    "UNAVAILABLE" => Health::Unavailable,
+                    _ => Health::Healthy,
+                };
+                let fee_val: i64 = r.try_get("fee_minor")?;
+                let prio: i32 = r.try_get("priority")?;
+                let health_sec: i64 = r.try_get("health_sec")?;
+                candidates.push(ProviderCandidate {
+                    tenant: *ctx,
+                    enabled: r.try_get("enabled")?,
+                    account_ref: r.try_get("account_ref")?,
+                    payment_methods: pms,
+                    capabilities: ProviderCapabilities {
+                        provider_key: r.try_get("provider_key")?,
+                        supported_currencies: vec![Currency::Inr],
+                        min_amount: Money::new(100, Currency::Inr)
+                            .map_err(|e| DbError::InvalidState(e.to_string()))?,
+                        max_amount: Money::new(10_000_000, Currency::Inr)
+                            .map_err(|e| DbError::InvalidState(e.to_string()))?,
+                        supports_authenticated_inquiry: true,
+                        supports_idempotent_initiation: true,
+                        supports_refunds: r.try_get("supports_refunds")?,
+                        supports_payouts: false,
+                    },
+                    priority: u32::try_from(prio.max(0)).unwrap_or(u32::MAX),
+                    health,
+                    health_observed_at: u64::try_from(health_sec.max(0)).unwrap_or(0),
+                    fee: Money::new(fee_val, Currency::Inr)
+                        .map_err(|e| DbError::InvalidState(e.to_string()))?,
+                    fee_schedule_version: r.try_get("fee_schedule_version")?,
+                });
+            }
+
+            let policy = RoutePolicy {
+                version: "v1-sandbox-ranked".to_owned(),
+                max_health_age: 3600,
+                tie_break: TieBreak::HealthThenFee,
+            };
+            let request = RouteRequest {
+                tenant: *ctx,
+                order_id: OrderId::from_bytes(*order_uuid.as_bytes()),
+                attempt_id: AttemptId::from_bytes(*pre_attempt_id.as_bytes()),
+                operation_id: OperationId::from_bytes(*pre_operation_id.as_bytes()),
+                method,
+                amount: money,
+            };
+            let history = RouteHistory {
+                order: OrderWindow {
+                    status: order_status,
+                    expires_at: order_exp,
+                },
+                intent: current_status,
+                prior: &prior_refs,
+            };
+
+            let decision = select_route(request, &policy, history, &candidates, now_sec)
+                .map_err(|e| DbError::InvalidState(format!("route selection failed: {e:?}")))?;
+
+            let mut all_keys = Vec::with_capacity(1 + decision.alternatives().len());
+            all_keys.push(format!("\"{}\"", decision.chosen().provider_key));
+            for alt in decision.alternatives() {
+                all_keys.push(format!("\"{}\"", alt.provider_key));
+            }
+            (
+                decision.chosen().provider_key.clone(),
+                decision.chosen().account_ref.clone(),
+                decision.chosen().fee.amount_minor(),
+                decision.policy().version.clone(),
+                format!("[{}]", all_keys.join(",")),
+                "v1_domain_select_route".to_owned(),
+            )
+        } else {
+            (
+                provider_key.to_owned(),
+                "acct_01".to_owned(),
+                0_i64,
+                "v0-static-1".to_owned(),
+                format!("[\"{provider_key}\"]"),
+                "v0_single_eligible_provider".to_owned(),
+            )
+        };
+
         let attempt_row = sqlx::query(
-            "INSERT INTO app.payment_attempts (tenant_id, mode, intent_id, operation_id, rail, provider_key, status)
-             VALUES ($1, $2::app.environment_mode, $3, gen_random_uuid(), $4, $5, 'CREATED')
+            "INSERT INTO app.payment_attempts (id, tenant_id, mode, intent_id, operation_id, rail, provider_key, status)
+             VALUES ($1, $2, $3::app.environment_mode, $4, $5, $6, $7, 'CREATED')
              RETURNING id, operation_id, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at",
         )
+        .bind(pre_attempt_id)
         .bind(tenant_uuid)
         .bind(ctx.mode().as_str())
         .bind(intent_uuid)
+        .bind(pre_operation_id)
         .bind(rail.as_str())
-        .bind(provider_key)
+        .bind(&chosen_provider)
         .fetch_one(&mut *tx)
         .await?;
 
@@ -369,14 +554,18 @@ impl PaymentRepository {
 
         sqlx::query(
             "INSERT INTO app.attempt_route_snapshots
-             (attempt_id, tenant_id, mode, policy_version, selected_provider, candidate_providers, selection_reason)
-             VALUES ($1, $2, $3::app.environment_mode, 'v0-static-1', $4, $5, 'v0_single_eligible_provider')",
+             (attempt_id, tenant_id, mode, policy_version, selected_provider, selected_account_ref, fee_minor, candidate_providers, selection_reason)
+             VALUES ($1, $2, $3::app.environment_mode, $4, $5, $6, $7, $8, $9)",
         )
         .bind(attempt_id)
         .bind(tenant_uuid)
         .bind(ctx.mode().as_str())
-        .bind(provider_key)
-        .bind(format!("[\"{provider_key}\"]"))
+        .bind(&policy_ver)
+        .bind(&chosen_provider)
+        .bind(&chosen_account_ref)
+        .bind(chosen_fee_minor)
+        .bind(&candidate_json)
+        .bind(&sel_reason)
         .execute(&mut *tx)
         .await?;
 

@@ -1322,3 +1322,283 @@ fn finality_matrix_never_posts_unverified_or_held_collection_as_paid() {
         }
     }
 }
+
+fn v1_details() -> PaymentInitiation {
+    let original = details();
+    PaymentInitiation {
+        order_reference: original.order_reference,
+        beneficiary: original.beneficiary,
+        timeout_ms: original.timeout_ms,
+    }
+}
+
+fn v1_provider<'a>(
+    candidate: &'a ProviderCandidate,
+    source: &'a str,
+    key: &'a str,
+) -> PaymentProvider<'a> {
+    PaymentProvider {
+        candidate,
+        inquiry_source: source,
+        inquiry_key_id: key,
+    }
+}
+
+#[test]
+fn v1_multi_provider_selection_freezes_the_winning_account_and_inquiry_authority() {
+    let a = candidate("bank-a");
+    let mut b = candidate("bank-b");
+    b.account_ref = "provider-b-merchant-account".into();
+    let a = v1_provider(&a, "inquiry-a", "key-a");
+    let b = v1_provider(&b, "inquiry-b", "key-b");
+    let input = MultiProviderTarget {
+        reservation: target(RouteHistory {
+            order: order(),
+            intent: I::Unpaid,
+            prior: &[],
+        }),
+        retirements: &[],
+    };
+    let choose = |providers: &[PaymentProvider<'_>]| {
+        reserve_multi_provider_payment(
+            input,
+            route_request(),
+            v1_details(),
+            &policy(),
+            providers,
+            START,
+        )
+    };
+    let first = choose(&[b, a]).unwrap();
+    assert_eq!(first, choose(&[a, b]).unwrap());
+    assert_eq!(first.operation.route().chosen().provider_key, "bank-a");
+    assert_eq!(first.operation.expected().source, "inquiry-a");
+    assert_eq!(first.operation.expected().key_id, "key-a");
+    assert_eq!(
+        first.operation.route().alternatives()[0].provider_key,
+        "bank-b"
+    );
+    let unconfigured = PaymentProvider {
+        inquiry_key_id: "",
+        ..a
+    };
+    let second = choose(&[unconfigured, b]).unwrap();
+    assert_eq!(
+        second.operation.expected().namespace.account_ref,
+        "provider-b-merchant-account"
+    );
+    assert_eq!(second.operation.expected().source, "inquiry-b");
+    assert_eq!(second.operation.expected().key_id, "key-b");
+    assert_eq!(
+        second.operation.initiation().idempotency_key,
+        format!("op:{}", route_request().operation_id)
+    );
+    assert_eq!(
+        choose(&[a, b, a]),
+        Err(OrchestrationError::Route(RouteError::DuplicateProvider))
+    );
+}
+
+#[test]
+fn v1_fallback_requires_a_matching_persisted_proof_for_every_historical_attempt() {
+    let mut store = Store::new(reservation());
+    lost_response(&mut store);
+    let bank_a = candidate("bank-a");
+    let bank_b = candidate("bank-b");
+    let providers = [
+        v1_provider(&bank_a, "bank-a-inquiry", "key-a"),
+        v1_provider(&bank_b, "bank-b-inquiry", "key-b"),
+    ];
+    let original = route_request();
+    let new_request = RouteRequest {
+        attempt_id: AttemptId::from_bytes([50; 16]),
+        operation_id: OperationId::from_bytes([51; 16]),
+        ..original
+    };
+    let select =
+        |intent, prior: &[PriorRoute<'_>], retirements: &[RetiredPaymentAttempt], req, held| {
+            reserve_multi_provider_payment(
+                MultiProviderTarget {
+                    reservation: ReservationTarget {
+                        collection_held: held,
+                        ..target(RouteHistory {
+                            order: order(),
+                            intent,
+                            prior,
+                        })
+                    },
+                    retirements,
+                },
+                req,
+                v1_details(),
+                &policy(),
+                &providers,
+                105,
+            )
+        };
+    let prior = |status| PriorRoute {
+        status,
+        attempt_id: original.attempt_id,
+        operation_id: original.operation_id,
+        provider_key: "bank-a",
+    };
+    let failure = final_command(&store, 102, NormalizedOutcome::Failed, "", 1);
+    let proof = failure.retirement(&store.op).unwrap().unwrap();
+    assert_eq!(proof.proof, FailureProof::VerifiedNoCredit);
+    assert_eq!(
+        select(I::Failed, &[prior(A::Failed)], &[], new_request, false),
+        Err(OrchestrationError::Route(RouteError::StartBlocked))
+    );
+    for status in [
+        A::Created,
+        A::Dispatched,
+        A::Pending,
+        A::Unknown,
+        A::Succeeded,
+    ] {
+        assert_eq!(
+            select(
+                I::Failed,
+                &[prior(status)],
+                std::slice::from_ref(&proof),
+                new_request,
+                false
+            ),
+            Err(OrchestrationError::Route(RouteError::StartBlocked))
+        );
+    }
+    let mismatched = RetiredPaymentAttempt {
+        order_id: OrderId::from_bytes([61; 16]),
+        ..proof.clone()
+    };
+    assert_eq!(
+        select(
+            I::Failed,
+            &[prior(A::Failed)],
+            &[mismatched],
+            new_request,
+            false
+        ),
+        Err(OrchestrationError::Route(RouteError::StartBlocked))
+    );
+    assert_eq!(
+        select(
+            I::Failed,
+            &[prior(A::Failed)],
+            std::slice::from_ref(&proof),
+            new_request,
+            true
+        ),
+        Err(OrchestrationError::CollectionHeld)
+    );
+    assert_eq!(
+        select(
+            I::Failed,
+            &[prior(A::Failed)],
+            std::slice::from_ref(&proof),
+            original,
+            false
+        ),
+        Err(OrchestrationError::Route(RouteError::StartBlocked))
+    );
+    store.commit(&failure, 102, None).unwrap();
+    let reserved = select(
+        store.intent,
+        &[prior(store.attempt)],
+        &[proof],
+        new_request,
+        false,
+    )
+    .unwrap();
+    assert_eq!(reserved.operation.route().chosen().provider_key, "bank-b");
+    assert_eq!(reserved.operation.expected().source, "bank-b-inquiry");
+    assert_ne!(
+        reserved.operation.initiation().operation_id,
+        store.op.initiation().operation_id
+    );
+}
+
+#[test]
+fn noncanonical_provider_history_cannot_bypass_fallback_exclusion() {
+    let a = candidate("bank-a");
+    let providers = [v1_provider(&a, "inquiry-a", "key-a")];
+    let original = route_request();
+    let next = RouteRequest {
+        attempt_id: AttemptId::from_bytes([71; 16]),
+        operation_id: OperationId::from_bytes([72; 16]),
+        ..original
+    };
+    let prior = [PriorRoute {
+        status: A::Failed,
+        attempt_id: original.attempt_id,
+        operation_id: original.operation_id,
+        provider_key: "bank-a ",
+    }];
+    let snapshot = target(RouteHistory {
+        order: order(),
+        intent: I::Failed,
+        prior: &prior,
+    });
+    let proof = [RetiredPaymentAttempt {
+        tenant: snapshot.tenant,
+        order_id: snapshot.order_id,
+        intent_id: snapshot.intent_id,
+        attempt_id: original.attempt_id,
+        operation_id: original.operation_id,
+        provider_key: "bank-a ".into(),
+        proof: FailureProof::VerifiedNoCredit,
+    }];
+    assert_eq!(
+        reserve_multi_provider_payment(
+            MultiProviderTarget {
+                reservation: snapshot,
+                retirements: &proof
+            },
+            next,
+            v1_details(),
+            &policy(),
+            &providers,
+            START,
+        ),
+        Err(OrchestrationError::Route(RouteError::StartBlocked))
+    );
+
+    let mut alias = candidate("bank-a");
+    alias.account_ref.push(' ');
+    let clean = target(RouteHistory {
+        order: order(),
+        intent: I::Unpaid,
+        prior: &[],
+    });
+    assert_eq!(
+        reserve_multi_provider_payment(
+            MultiProviderTarget {
+                reservation: clean,
+                retirements: &[]
+            },
+            next,
+            v1_details(),
+            &policy(),
+            &[v1_provider(&alias, "source", "key")],
+            START,
+        ),
+        Err(OrchestrationError::Route(RouteError::NoEligibleProvider))
+    );
+
+    let existing = reservation();
+    let route = existing.operation.route();
+    let snapshot = RouteDecision::from_persisted(
+        route.request(),
+        route.policy().clone(),
+        route.decided_at(),
+        crate::payment::routing::RankedCandidate {
+            account_ref: alias.account_ref,
+            ..route.chosen().clone()
+        },
+        route.alternatives().to_vec(),
+    );
+    assert_eq!(
+        PaymentOperation::from_frozen(existing.operation.intent_id, snapshot, details()),
+        Err(OrchestrationError::ScopeMismatch)
+    );
+}
