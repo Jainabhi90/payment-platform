@@ -310,7 +310,7 @@ async fn payment_api_enforces_idempotency_concurrency_recovery_and_isolation() {
         .await
         .expect("claim")
         .expect("queued dispatch job exists");
-    assert_eq!(job.job_kind, "DISPATCH");
+    assert_eq!(job.job_kind, "INITIATE");
     assert_eq!(job.attempt_count, 1);
 
     // Since lease_seconds = -1 (expired), worker-2 recovers the same job!

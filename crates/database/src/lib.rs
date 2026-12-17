@@ -15,6 +15,9 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::types::Uuid;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 
+pub mod orchestration;
+pub use orchestration::*;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DbError {
     InvalidId(String),
@@ -379,7 +382,7 @@ impl PaymentRepository {
 
         sqlx::query(
             "INSERT INTO app.payment_jobs (tenant_id, mode, attempt_id, operation_id, job_kind, status, max_attempts)
-             VALUES ($1, $2::app.environment_mode, $3, $4, 'DISPATCH', 'QUEUED', 5)",
+             VALUES ($1, $2::app.environment_mode, $3, $4, 'INITIATE', 'QUEUED', 5)",
         )
         .bind(tenant_uuid)
         .bind(ctx.mode().as_str())
@@ -1087,7 +1090,7 @@ async fn complete_idempotency(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn record_transition(
+pub(crate) async fn record_transition(
     tx: &mut Transaction<'_, Postgres>,
     tenant_uuid: Uuid,
     mode: &str,
@@ -1140,11 +1143,11 @@ fn map_order_row(row: &sqlx::postgres::PgRow) -> Result<OrderResponse, DbError> 
     })
 }
 
-fn parse_uuid(s: &str) -> Result<Uuid, DbError> {
+pub(crate) fn parse_uuid(s: &str) -> Result<Uuid, DbError> {
     Uuid::parse_str(s).map_err(|_| DbError::InvalidId(s.to_owned()))
 }
 
-fn parse_intent_status(s: &str) -> Result<IntentStatus, DbError> {
+pub(crate) fn parse_intent_status(s: &str) -> Result<IntentStatus, DbError> {
     match s {
         "UNPAID" => Ok(IntentStatus::Unpaid),
         "PROCESSING" => Ok(IntentStatus::Processing),
@@ -1155,7 +1158,17 @@ fn parse_intent_status(s: &str) -> Result<IntentStatus, DbError> {
     }
 }
 
-fn parse_attempt_status(s: &str) -> Result<AttemptStatus, DbError> {
+pub(crate) const fn intent_status_str(s: IntentStatus) -> &'static str {
+    match s {
+        IntentStatus::Unpaid => "UNPAID",
+        IntentStatus::Processing => "PROCESSING",
+        IntentStatus::ActionRequired => "ACTION_REQUIRED",
+        IntentStatus::Failed => "FAILED",
+        IntentStatus::Paid => "PAID",
+    }
+}
+
+pub(crate) fn parse_attempt_status(s: &str) -> Result<AttemptStatus, DbError> {
     match s {
         "CREATED" => Ok(AttemptStatus::Created),
         "DISPATCHED" => Ok(AttemptStatus::Dispatched),
@@ -1167,7 +1180,7 @@ fn parse_attempt_status(s: &str) -> Result<AttemptStatus, DbError> {
     }
 }
 
-const fn attempt_status_str(s: AttemptStatus) -> &'static str {
+pub(crate) const fn attempt_status_str(s: AttemptStatus) -> &'static str {
     match s {
         AttemptStatus::Created => "CREATED",
         AttemptStatus::Dispatched => "DISPATCHED",
@@ -1176,6 +1189,10 @@ const fn attempt_status_str(s: AttemptStatus) -> &'static str {
         AttemptStatus::Failed => "FAILED",
         AttemptStatus::Succeeded => "SUCCEEDED",
     }
+}
+
+pub(crate) fn encode_hex_32(bytes: &[u8; 32]) -> String {
+    to_hex_32(bytes)
 }
 
 fn to_hex_32(bytes: &[u8; 32]) -> String {

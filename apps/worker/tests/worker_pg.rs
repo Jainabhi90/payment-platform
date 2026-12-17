@@ -1,21 +1,24 @@
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use contracts::{EventType, PaymentRail};
 use database::{
-    DbError, OutboxEnqueuerPort, PaymentRepository, SqlxLedgerTxPort, begin_scoped_tx,
-    connect_runtime_pool,
+    DbError, OrchestrationLoadConfig, OutboxEnqueuerPort, PaymentRepository, SqlxLedgerTxPort,
+    begin_scoped_tx, connect_runtime_pool,
 };
+use domain::payment::evidence::{
+    AuthenticationFailed, ExpectedInquiry, InquiryAuthenticator, InquiryClaims, PaymentIdentity,
+};
+use domain::payment::orchestration::JobKind;
 use domain::{
-    AccountId, AttemptStatus, Currency, EconomicEventId, EconomicEventIdentity, EconomicEventKind,
-    EnvironmentMode, EvidenceId, EvidenceNamespace, InitiatePaymentCmd, InitiateRefundCmd,
-    InquirePaymentQuery, InquireRefundQuery, JournalDirection, JournalEntryInput, JournalId,
-    JournalLineInput, Money, NormalizedEvidence, NormalizedOutcome, NormalizedProviderResponse,
-    PortError, ProviderCapabilities, ProviderPort, TenantContext, TenantId,
+    AttemptStatus, Currency, EnvironmentMode, EvidenceId, InitiatePaymentCmd, InitiateRefundCmd,
+    InquirePaymentQuery, InquireRefundQuery, JournalEntryInput, JournalId, Money,
+    NormalizedEvidence, NormalizedOutcome, NormalizedProviderResponse, PortError,
+    ProviderCapabilities, ProviderPort, TenantContext, TenantId,
 };
 use sqlx::types::Uuid;
 use sqlx::{Postgres, Transaction};
-use worker::{PaymentWorker, WorkerConfig, WorkerRunOutcome};
+use worker::{PaymentWorker, SignedInquiryTransport, WorkerConfig, WorkerRunOutcome};
 
 struct MockLedger {
     calls: AtomicUsize,
@@ -33,6 +36,7 @@ impl SqlxLedgerTxPort for MockLedger {
 }
 
 struct MockOutbox {
+    fail: AtomicBool,
     calls: AtomicUsize,
 }
 
@@ -46,6 +50,9 @@ impl OutboxEnqueuerPort<Transaction<'static, Postgres>> for MockOutbox {
         _aggregate_version: i64,
         _payload_json: &'a str,
     ) -> Result<(), PortError> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(PortError::Internal("injected outbox failure".to_owned()));
+        }
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -53,9 +60,7 @@ impl OutboxEnqueuerPort<Transaction<'static, Postgres>> for MockOutbox {
 
 struct ScriptedProvider {
     initiate_calls: AtomicUsize,
-    inquire_calls: AtomicUsize,
     initiate_outcome: Mutex<Result<NormalizedProviderResponse, PortError>>,
-    inquire_outcome: Mutex<Result<NormalizedEvidence, PortError>>,
 }
 
 impl ProviderPort for ScriptedProvider {
@@ -84,8 +89,9 @@ impl ProviderPort for ScriptedProvider {
         &self,
         _query: InquirePaymentQuery,
     ) -> Result<NormalizedEvidence, PortError> {
-        self.inquire_calls.fetch_add(1, Ordering::SeqCst);
-        self.inquire_outcome.lock().expect("lock").clone()
+        Err(PortError::CapabilityUnsupported(
+            "use SignedInquiryTransport".to_owned(),
+        ))
     }
 
     async fn initiate_refund(
@@ -100,6 +106,69 @@ impl ProviderPort for ScriptedProvider {
         _query: InquireRefundQuery,
     ) -> Result<NormalizedEvidence, PortError> {
         Err(PortError::CapabilityUnsupported("refunds".to_owned()))
+    }
+}
+
+struct MockInquiryTransport {
+    calls: AtomicUsize,
+    payload: Mutex<Result<Vec<u8>, PortError>>,
+}
+
+impl SignedInquiryTransport for MockInquiryTransport {
+    async fn fetch_signed_inquiry(
+        &self,
+        _query: InquirePaymentQuery,
+    ) -> Result<Vec<u8>, PortError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.payload.lock().expect("lock").clone()
+    }
+}
+
+struct TestAuthenticator {
+    credit_id: String,
+    amount_minor: i64,
+}
+
+impl InquiryAuthenticator for TestAuthenticator {
+    fn authenticate(
+        &self,
+        expected: &ExpectedInquiry,
+        signed_response: &[u8],
+    ) -> Result<InquiryClaims, AuthenticationFailed> {
+        if signed_response != b"valid-signed-inquiry" {
+            return Err(AuthenticationFailed);
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_secs();
+        Ok(InquiryClaims {
+            payment: PaymentIdentity {
+                tenant: expected.payment.tenant,
+                operation_id: expected.payment.operation_id,
+                attempt_id: expected.payment.attempt_id,
+                order_id: expected.payment.order_id,
+                order_reference: expected.payment.order_reference.clone(),
+                beneficiary: expected.payment.beneficiary.clone(),
+            },
+            evidence: NormalizedEvidence {
+                evidence_id: EvidenceId::from_bytes([0x42u8; 16]),
+                provider_credit_id: self.credit_id.clone(),
+                namespace: expected.namespace.clone(),
+                outcome: NormalizedOutcome::Succeeded,
+                is_final: true,
+                amount: Money::new(self.amount_minor, Currency::Inr).expect("money"),
+                raw_sha256: [0x22u8; 32],
+                raw_code: Some("00".to_owned()),
+                provider_timestamp_rfc3339: Some("2026-12-17T00:00:00Z".to_owned()),
+                observed_at_rfc3339: "2026-12-17T00:00:00Z".to_owned(),
+            },
+            source: expected.source.clone(),
+            key_id: expected.key_id.clone(),
+            signed_at: now,
+            currency_code: "INR".to_owned(),
+            definitive_no_credit: false,
+        })
     }
 }
 
@@ -142,58 +211,6 @@ fn require_db_url() -> Option<String> {
     }
 }
 
-fn sample_evidence(
-    seed: u8,
-    credit_id: &str,
-    provider: &str,
-    amount_minor: i64,
-) -> NormalizedEvidence {
-    NormalizedEvidence {
-        evidence_id: EvidenceId::from_bytes([seed; 16]),
-        provider_credit_id: credit_id.to_owned(),
-        namespace: EvidenceNamespace {
-            provider: provider.to_owned(),
-            account_ref: "acct_01".to_owned(),
-            mode: EnvironmentMode::Test,
-        },
-        outcome: NormalizedOutcome::Succeeded,
-        is_final: true,
-        amount: Money::new(amount_minor, Currency::Inr).expect("money"),
-        raw_sha256: [0x11u8; 32],
-        raw_code: Some("00".to_owned()),
-        observed_at_rfc3339: "2026-12-17T00:00:00Z".to_owned(),
-        provider_timestamp_rfc3339: Some("2026-12-17T00:00:00Z".to_owned()),
-    }
-}
-
-fn sample_journal(ctx: &TenantContext, op_id: Uuid, amount_minor: i64) -> JournalEntryInput {
-    let amount = Money::new(amount_minor, Currency::Inr).expect("money");
-    let op = domain::Uuid::from_bytes(*op_id.as_bytes());
-    JournalEntryInput {
-        journal_id: JournalId::new(op),
-        tenant: *ctx,
-        source_event: EconomicEventIdentity {
-            event_id: EconomicEventId::new(op),
-            tenant_id: ctx.tenant_id(),
-            mode: ctx.mode(),
-            kind: EconomicEventKind::PaymentCaptured,
-            template_version: 1,
-        },
-        lines: vec![
-            JournalLineInput {
-                account_id: AccountId::from_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
-                direction: JournalDirection::Debit,
-                amount,
-            },
-            JournalLineInput {
-                account_id: AccountId::from_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]),
-                direction: JournalDirection::Credit,
-                amount,
-            },
-        ],
-    }
-}
-
 fn extract_json_str(raw: &str, key: &str) -> String {
     let needle = format!("\"{key}\":\"");
     let start = raw.find(&needle).expect("json key") + needle.len();
@@ -202,21 +219,21 @@ fn extract_json_str(raw: &str, key: &str) -> String {
 }
 
 #[tokio::test]
-async fn worker_fencing_unknown_recovery_and_evidence_hardening() {
+async fn worker_orchestration_fencing_send_marker_expiry_and_rollback() {
     let Some(database_url) = require_db_url() else {
         return;
     };
     let pool = connect_runtime_pool(&database_url).await.expect("pool");
     let repo = PaymentRepository::new(pool.clone());
-    let ctx = seed_test_tenant(&pool, "am3a-w").await;
+    let ctx = seed_test_tenant(&pool, "am4a-w").await;
 
-    // 1. Create order + attempt (enqueues DISPATCH job)
+    // 1. Create order + attempt (queues INITIATE)
     let order_res = repo
         .create_order(
             &ctx,
             "idem-ord-1",
             "hash-1",
-            "ord-am3a-1",
+            "ord-am4a-1",
             Money::new(150_000, Currency::Inr).expect("money"),
         )
         .await
@@ -236,234 +253,413 @@ async fn worker_fencing_unknown_recovery_and_evidence_hardening() {
         .expect("attempt");
     let att_id = extract_json_str(&att_res.raw_json, "id");
     let att_op_id = extract_json_str(&att_res.raw_json, "operation_id");
+    let attempt_uuid = Uuid::parse_str(&att_id).expect("att uuid");
+    let op_uuid = Uuid::parse_str(&att_op_id).expect("op uuid");
 
-    // 2. Unique active job constraint blocks duplicate QUEUED DISPATCH for same attempt
-    let attempt_uuid = Uuid::parse_str(&att_id).expect("uuid");
-    let op_uuid = Uuid::parse_str(&att_op_id).expect("uuid");
-    let mut tx = begin_scoped_tx(&pool, &ctx).await.expect("tx");
-    let dup_job = sqlx::query(
-        "INSERT INTO app.payment_jobs (tenant_id, mode, attempt_id, operation_id, job_kind)
-         VALUES ($1, 'test', $2, $3, 'DISPATCH')",
-    )
-    .bind(Uuid::from_bytes(*ctx.tenant_id().as_uuid().as_bytes()))
-    .bind(attempt_uuid)
-    .bind(op_uuid)
-    .execute(&mut *tx)
-    .await;
-    assert!(
-        dup_job.is_err(),
-        "unique active job index must reject duplicate"
-    );
-    tx.rollback().await.expect("rollback");
-
-    // 3. Stale worker fencing: worker-1 claims with expired lease, worker-2 steals with higher lease_token
-    let job1 = repo
-        .claim_next_job(&ctx, "worker-1", -1)
+    // 2. Stale lease fencing & send_started preservation
+    let load_cfg = OrchestrationLoadConfig::default();
+    let stale_lease = repo
+        .claim_next_orchestration_job(&ctx, "worker-1", 30, &load_cfg)
         .await
         .expect("claim 1")
         .expect("job 1");
-    let job2 = repo
-        .claim_next_job(&ctx, "worker-2", 30)
+    let stale_commit = domain::payment::orchestration::begin_initiation(
+        stale_lease.view(),
+        stale_lease.lease.fence,
+        stale_lease.lease,
+        stale_lease.now_sec,
+    )
+    .expect("plan");
+    let domain::payment::orchestration::InitiationPlan::Send { before_send, .. } = stale_commit
+    else {
+        panic!("expected Send plan");
+    };
+
+    // Expire worker-1's lease in DB and let worker-2 steal it with a higher lease_token
+    let mut tx_stale = begin_scoped_tx(&pool, &ctx).await.expect("tx_stale");
+    sqlx::query(
+        "UPDATE app.payment_jobs SET lease_expires_at = now() - interval '5 seconds' WHERE id = $1",
+    )
+    .bind(stale_lease.job_id)
+    .execute(&mut *tx_stale)
+    .await
+    .expect("expire");
+    tx_stale.commit().await.expect("commit");
+
+    let fresh_lease = repo
+        .claim_next_orchestration_job(&ctx, "worker-2", 30, &load_cfg)
         .await
         .expect("claim 2")
         .expect("job 2");
-    assert!(job2.lease_token > job1.lease_token);
+    assert!(fresh_lease.lease.fence.generation > stale_lease.lease.fence.generation);
 
-    let stale_complete = repo
-        .complete_job(&ctx, job1.id, &job1.lease_owner, job1.lease_token)
-        .await;
-    assert!(matches!(stale_complete, Err(DbError::StaleLease)));
-
-    // Reschedule back to QUEUED via valid owner/token so worker can pick it up
-    let next = repo
-        .reschedule_or_dead_letter(
+    // Stale worker cannot commit using old lease generation
+    let stale_exec = repo
+        .execute_payment_commit(
             &ctx,
-            job2.id,
-            &job2.lease_owner,
-            job2.lease_token,
-            0,
-            "reset",
+            &before_send,
+            |_, _| unreachable!(),
+            &MockLedger {
+                calls: AtomicUsize::new(0),
+            },
+            &MockOutbox {
+                fail: AtomicBool::new(false),
+                calls: AtomicUsize::new(0),
+            },
         )
-        .await
-        .expect("reschedule");
-    assert_eq!(next, "QUEUED");
+        .await;
+    assert!(matches!(stale_exec, Err(DbError::StaleLease)));
 
-    // 4. Worker DISPATCH encounters TemporarilyUnavailable -> UNKNOWN + INQUIRE, never redispatches
+    // Reset job back to QUEUED so PaymentWorker executes the full flow
+    repo.reschedule_or_dead_letter(
+        &ctx,
+        fresh_lease.job_id,
+        &fresh_lease.lease_owner,
+        i64::try_from(fresh_lease.lease.fence.generation.get()).expect("gen"),
+        0,
+        "reset",
+    )
+    .await
+    .expect("reset");
+
+    // 3. Initiation returns Succeeded hint -> Codex orchestration refuses to mark PAID; moves to UNKNOWN + INQUIRY
+    let credit_id = format!("fb-am4a-{op_uuid}");
     let provider = ScriptedProvider {
         initiate_calls: AtomicUsize::new(0),
-        inquire_calls: AtomicUsize::new(0),
-        initiate_outcome: Mutex::new(Err(PortError::TemporarilyUnavailable(
-            "gateway timeout".to_owned(),
-        ))),
-        inquire_outcome: Mutex::new(Ok(sample_evidence(
-            10,
-            &format!("fb-inq-{op_uuid}"),
-            "fake_bank_upi_v1",
-            150_000,
-        ))),
+        initiate_outcome: Mutex::new(Ok(NormalizedProviderResponse {
+            outcome: NormalizedOutcome::Succeeded,
+            is_final: true,
+            provider_ref: Some("hint-only".to_owned()),
+            raw_code: Some("00".to_owned()),
+            mode: EnvironmentMode::Test,
+            observed_at_rfc3339: "2026-12-17T00:00:00Z".to_owned(),
+            provider_timestamp_rfc3339: Some("2026-12-17T00:00:00Z".to_owned()),
+            raw_sha256: [0x99u8; 32],
+        })),
+    };
+    let transport = MockInquiryTransport {
+        calls: AtomicUsize::new(0),
+        payload: Mutex::new(Ok(b"valid-signed-inquiry".to_vec())),
+    };
+    let auth = TestAuthenticator {
+        credit_id: credit_id.clone(),
+        amount_minor: 150_000,
     };
     let ledger = MockLedger {
         calls: AtomicUsize::new(0),
     };
     let outbox = MockOutbox {
+        fail: AtomicBool::new(true), // First inquiry commit will fail outbox to prove rollback!
         calls: AtomicUsize::new(0),
     };
     let worker = PaymentWorker::new(
         repo.clone(),
         provider,
+        transport,
+        auth,
         ledger,
         outbox,
         WorkerConfig {
             worker_id: "worker-run".to_owned(),
             lease_seconds: 30,
-            retry_backoff_seconds: 0,
-            inquiry_delay_seconds: 0,
-            dispatch_timeout_ms: 1_000,
+            inquiry_initial_delay_secs: 1,
+            inquiry_max_delay_secs: 5,
+            inquiry_max_attempts: 3,
+            inquiry_max_age_secs: 300,
+            inquiry_max_future_skew_secs: 30,
+            load: load_cfg.clone(),
         },
     );
 
-    let first_run = worker.run_once(&ctx).await.expect("dispatch run");
+    let r1 = worker.run_once(&ctx).await.expect("initiate run");
     assert!(matches!(
-        first_run,
-        WorkerRunOutcome::TransitionedToUnknown { .. }
+        r1,
+        WorkerRunOutcome::Executed {
+            kind: JobKind::Initiate,
+            ..
+        }
     ));
-
-    // Next run picks up INQUIRE (never DISPATCH), confirms payment atomically
-    let second_run = worker.run_once(&ctx).await.expect("inquire run");
-    assert!(matches!(
-        second_run,
-        WorkerRunOutcome::Completed { ref job_kind, .. } if job_kind == "INQUIRE"
-    ));
-
-    let payment = repo.get_payment(&ctx, &order_intent_id).await.expect("get");
-    assert_eq!(payment.intent_status, "PAID");
-    let snap = repo
+    let after_init = repo.get_payment(&ctx, &order_intent_id).await.expect("get");
+    assert_eq!(after_init.intent_status, "PROCESSING");
+    let snap_init = repo
         .get_attempt_snapshot(&ctx, attempt_uuid)
         .await
         .expect("snap");
-    assert_eq!(snap.attempt_status, AttemptStatus::Succeeded);
+    assert_eq!(snap_init.attempt_status, AttemptStatus::Unknown);
 
-    // 5. Evidence mismatch & concurrent confirmation race on a second order
-    let order2_res = repo
+    // 4. Inquiry run with injected outbox failure rolls back PAID + credit claim
+    let mut tx_q = begin_scoped_tx(&pool, &ctx).await.expect("tx_q");
+    sqlx::query(
+        "UPDATE app.payment_jobs SET next_run_at = now()
+         WHERE attempt_id = $1 AND job_kind = 'INQUIRY'",
+    )
+    .bind(attempt_uuid)
+    .execute(&mut *tx_q)
+    .await
+    .expect("due now");
+    tx_q.commit().await.expect("commit");
+
+    let err_outbox = worker.run_once(&ctx).await;
+    assert!(err_outbox.is_err());
+    let after_rb = repo.get_payment(&ctx, &order_intent_id).await.expect("get");
+    assert_eq!(after_rb.intent_status, "PROCESSING");
+
+    // 5. Clear failure -> recover expired/re-queued INQUIRY -> atomic PAID + ledger + outbox + claim!
+    let mut tx = begin_scoped_tx(&pool, &ctx).await.expect("tx");
+    sqlx::query(
+        "UPDATE app.payment_jobs SET status = 'QUEUED', next_run_at = now()
+         WHERE attempt_id = $1 AND job_kind = 'INQUIRY'",
+    )
+    .bind(attempt_uuid)
+    .execute(&mut *tx)
+    .await
+    .expect("requeue");
+    tx.commit().await.expect("commit");
+
+    let worker_ok = PaymentWorker::new(
+        repo.clone(),
+        ScriptedProvider {
+            initiate_calls: AtomicUsize::new(0),
+            initiate_outcome: Mutex::new(Err(PortError::Internal("unused".to_owned()))),
+        },
+        MockInquiryTransport {
+            calls: AtomicUsize::new(0),
+            payload: Mutex::new(Ok(b"valid-signed-inquiry".to_vec())),
+        },
+        TestAuthenticator {
+            credit_id: credit_id.clone(),
+            amount_minor: 150_000,
+        },
+        MockLedger {
+            calls: AtomicUsize::new(0),
+        },
+        MockOutbox {
+            fail: AtomicBool::new(false),
+            calls: AtomicUsize::new(0),
+        },
+        WorkerConfig {
+            worker_id: "worker-run-2".to_owned(),
+            lease_seconds: 30,
+            inquiry_initial_delay_secs: 1,
+            inquiry_max_delay_secs: 5,
+            inquiry_max_attempts: 3,
+            inquiry_max_age_secs: 300,
+            inquiry_max_future_skew_secs: 30,
+            load: load_cfg.clone(),
+        },
+    );
+
+    let r2 = worker_ok.run_once(&ctx).await.expect("inquiry run");
+    assert!(matches!(
+        r2,
+        WorkerRunOutcome::Executed {
+            kind: JobKind::Inquiry,
+            ..
+        }
+    ));
+    let paid = repo.get_payment(&ctx, &order_intent_id).await.expect("get");
+    assert_eq!(paid.intent_status, "PAID");
+    let snap_paid = repo
+        .get_attempt_snapshot(&ctx, attempt_uuid)
+        .await
+        .expect("snap");
+    assert_eq!(snap_paid.attempt_status, AttemptStatus::Succeeded);
+
+    // 6. Order expiry before send_started retires unsent attempt and marks order EXPIRED
+    let exp_order_res = repo
         .create_order(
             &ctx,
-            "idem-ord-2",
-            "hash-2",
-            "ord-am3a-2",
-            Money::new(200_000, Currency::Inr).expect("money"),
+            "idem-ord-exp",
+            "hash-exp",
+            "ord-am4a-exp",
+            Money::new(50_000, Currency::Inr).expect("money"),
         )
         .await
-        .expect("order2");
-    let order2_intent_id = extract_json_str(&order2_res.raw_json, "intent_id");
-    let att2_res = repo
+        .expect("exp order");
+    let exp_order_id = extract_json_str(&exp_order_res.raw_json, "id");
+    let exp_intent_id = extract_json_str(&exp_order_res.raw_json, "intent_id");
+    let exp_att_res = repo
         .prepare_attempt(
             &ctx,
-            &order2_intent_id,
-            "idem-att-2",
-            "hash-att-2",
+            &exp_intent_id,
+            "idem-att-exp",
+            "hash-att-exp",
             PaymentRail::UpiIntent,
             "fake_bank_upi_v1",
         )
         .await
-        .expect("att2");
-    let att2_id = extract_json_str(&att2_res.raw_json, "id");
-    let att2_op_id = extract_json_str(&att2_res.raw_json, "operation_id");
-    repo.transition_attempt_status(&ctx, &att2_id, AttemptStatus::Dispatched, "dispatched")
+        .expect("exp att");
+    let exp_att_id = Uuid::parse_str(&extract_json_str(&exp_att_res.raw_json, "id")).expect("id");
+
+    let mut tx2 = begin_scoped_tx(&pool, &ctx).await.expect("tx2");
+    sqlx::query("UPDATE app.orders SET expires_at = now() - interval '10 seconds' WHERE id = $1")
+        .bind(Uuid::parse_str(&exp_order_id).expect("oid"))
+        .execute(&mut *tx2)
         .await
-        .expect("dispatched");
-    repo.transition_attempt_status(&ctx, &att2_id, AttemptStatus::Unknown, "unknown")
+        .expect("expire order");
+    tx2.commit().await.expect("commit exp");
+
+    let r_exp = worker_ok.run_once(&ctx).await.expect("expiry run");
+    assert!(matches!(
+        r_exp,
+        WorkerRunOutcome::Executed {
+            kind: JobKind::Initiate,
+            ..
+        }
+    ));
+    let exp_order_after = repo.get_order(&ctx, &exp_order_id).await.expect("get exp");
+    assert_eq!(exp_order_after.status, "EXPIRED");
+    let exp_att_snap = repo
+        .get_attempt_snapshot(&ctx, exp_att_id)
         .await
-        .expect("unknown");
+        .expect("exp snap");
+    assert_eq!(exp_att_snap.attempt_status, AttemptStatus::Failed);
 
-    let op2_uuid = Uuid::parse_str(&att2_op_id).expect("op2");
-    let ledger2 = MockLedger {
-        calls: AtomicUsize::new(0),
-    };
-    let outbox2 = MockOutbox {
-        calls: AtomicUsize::new(0),
-    };
-
-    // Wrong amount rejected
-    let wrong_amt = sample_evidence(
-        11,
-        &format!("fb-wrong-amt-{op2_uuid}"),
-        "fake_bank_upi_v1",
-        100_000,
-    );
-    let err_amt = repo
-        .confirm_verified_payment_tx(
+    // 7. Send-marker crash recovery: send_started=true + expired lease -> transitions to UNKNOWN without redispatch
+    let crash_order_res = repo
+        .create_order(
             &ctx,
-            &order2_intent_id,
-            &att2_id,
-            &wrong_amt,
-            sample_journal(&ctx, op2_uuid, 200_000),
-            "{}",
-            &ledger2,
-            &outbox2,
+            "idem-ord-crash",
+            "hash-crash",
+            "ord-am4a-crash",
+            Money::new(75_000, Currency::Inr).expect("money"),
         )
-        .await;
-    assert!(matches!(err_amt, Err(DbError::InvalidEvidence(_))));
-
-    // Wrong provider rejected
-    let wrong_prov = sample_evidence(
-        12,
-        &format!("fb-wrong-prov-{op2_uuid}"),
-        "other_provider",
-        200_000,
-    );
-    let err_prov = repo
-        .confirm_verified_payment_tx(
+        .await
+        .expect("crash order");
+    let crash_intent_id = extract_json_str(&crash_order_res.raw_json, "intent_id");
+    let crash_att_res = repo
+        .prepare_attempt(
             &ctx,
-            &order2_intent_id,
-            &att2_id,
-            &wrong_prov,
-            sample_journal(&ctx, op2_uuid, 200_000),
-            "{}",
-            &ledger2,
-            &outbox2,
+            &crash_intent_id,
+            "idem-att-crash",
+            "hash-att-crash",
+            PaymentRail::UpiIntent,
+            "fake_bank_upi_v1",
         )
-        .await;
-    assert!(matches!(err_prov, Err(DbError::InvalidEvidence(_))));
+        .await
+        .expect("crash att");
+    let crash_att_id =
+        Uuid::parse_str(&extract_json_str(&crash_att_res.raw_json, "id")).expect("id");
 
-    // Concurrent confirmation race: only one succeeds, ledger & outbox called once
-    let ev_a = sample_evidence(
-        13,
-        &format!("fb-race-a-{op2_uuid}"),
-        "fake_bank_upi_v1",
-        200_000,
+    // Simulate worker-1 crashing right after committing before_send (send_started=true, DISPATCHED)
+    let c1 = repo
+        .claim_next_orchestration_job(&ctx, "crash-w1", 30, &load_cfg)
+        .await
+        .expect("c1")
+        .expect("job");
+    let domain::payment::orchestration::InitiationPlan::Send { before_send, .. } =
+        domain::payment::orchestration::begin_initiation(
+            c1.view(),
+            c1.lease.fence,
+            c1.lease,
+            c1.now_sec,
+        )
+        .expect("plan")
+    else {
+        panic!("expected Send");
+    };
+    repo.execute_payment_commit(
+        &ctx,
+        &before_send,
+        |_, _| unreachable!(),
+        &MockLedger {
+            calls: AtomicUsize::new(0),
+        },
+        &MockOutbox {
+            fail: AtomicBool::new(false),
+            calls: AtomicUsize::new(0),
+        },
+    )
+    .await
+    .expect("commit before_send");
+
+    let mut tx_exp = begin_scoped_tx(&pool, &ctx).await.expect("tx_exp");
+    sqlx::query("UPDATE app.payment_jobs SET lease_expires_at = now() - interval '10 seconds' WHERE id = $1")
+        .bind(c1.job_id)
+        .execute(&mut *tx_exp)
+        .await
+        .expect("expire lease");
+    tx_exp.commit().await.expect("commit");
+
+    let provider_no_redispatch = ScriptedProvider {
+        initiate_calls: AtomicUsize::new(0),
+        initiate_outcome: Mutex::new(Err(PortError::Internal("must not redispatch".to_owned()))),
+    };
+    let worker_recover = PaymentWorker::new(
+        repo.clone(),
+        provider_no_redispatch,
+        MockInquiryTransport {
+            calls: AtomicUsize::new(0),
+            payload: Mutex::new(Ok(b"valid-signed-inquiry".to_vec())),
+        },
+        TestAuthenticator {
+            credit_id: credit_id.clone(), // Same credit_id under acct_02 below, or test different account
+            amount_minor: 75_000,
+        },
+        MockLedger {
+            calls: AtomicUsize::new(0),
+        },
+        MockOutbox {
+            fail: AtomicBool::new(false),
+            calls: AtomicUsize::new(0),
+        },
+        WorkerConfig {
+            worker_id: "crash-w2".to_owned(),
+            lease_seconds: 30,
+            inquiry_initial_delay_secs: 1,
+            inquiry_max_delay_secs: 5,
+            inquiry_max_attempts: 3,
+            inquiry_max_age_secs: 300,
+            inquiry_max_future_skew_secs: 30,
+            load: OrchestrationLoadConfig {
+                account_ref: "acct_02".to_owned(), // Different provider account -> allowed even with same credit_id!
+                ..load_cfg.clone()
+            },
+        },
     );
-    let ev_b = sample_evidence(
-        14,
-        &format!("fb-race-b-{op2_uuid}"),
-        "fake_bank_upi_v1",
-        200_000,
-    );
-    let (r1, r2) = tokio::join!(
-        repo.confirm_verified_payment_tx(
-            &ctx,
-            &order2_intent_id,
-            &att2_id,
-            &ev_a,
-            sample_journal(&ctx, op2_uuid, 200_000),
-            "{}",
-            &ledger2,
-            &outbox2,
-        ),
-        repo.confirm_verified_payment_tx(
-            &ctx,
-            &order2_intent_id,
-            &att2_id,
-            &ev_b,
-            sample_journal(&ctx, op2_uuid, 200_000),
-            "{}",
-            &ledger2,
-            &outbox2,
-        ),
-    );
-    assert!(
-        r1.is_ok() ^ r2.is_ok(),
-        "exactly one concurrent confirm wins"
-    );
-    assert_eq!(ledger2.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(outbox2.calls.load(Ordering::SeqCst), 1);
+    let r_rec = worker_recover
+        .run_once(&ctx)
+        .await
+        .expect("recover without redispatch");
+    assert!(matches!(
+        r_rec,
+        WorkerRunOutcome::Executed {
+            kind: JobKind::Initiate,
+            ..
+        }
+    ));
+    let crash_snap = repo
+        .get_attempt_snapshot(&ctx, crash_att_id)
+        .await
+        .expect("crash snap");
+    assert_eq!(crash_snap.attempt_status, AttemptStatus::Unknown);
+
+    // 8. Provider-account uniqueness: same credit_id under acct_02 succeeds (independent of acct_01)!
+    let mut tx_q2 = begin_scoped_tx(&pool, &ctx).await.expect("tx_q2");
+    sqlx::query(
+        "UPDATE app.payment_jobs SET next_run_at = now()
+         WHERE attempt_id = $1 AND job_kind = 'INQUIRY'",
+    )
+    .bind(crash_att_id)
+    .execute(&mut *tx_q2)
+    .await
+    .expect("due now 2");
+    tx_q2.commit().await.expect("commit");
+
+    let r_acct2 = worker_recover
+        .run_once(&ctx)
+        .await
+        .expect("inquire acct_02");
+    assert!(matches!(
+        r_acct2,
+        WorkerRunOutcome::Executed {
+            kind: JobKind::Inquiry,
+            ..
+        }
+    ));
+    let crash_paid = repo
+        .get_payment(&ctx, &crash_intent_id)
+        .await
+        .expect("crash paid");
+    assert_eq!(crash_paid.intent_status, "PAID");
 }

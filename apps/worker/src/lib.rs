@@ -1,32 +1,47 @@
-//! Durable payment execution & inquiry worker (A-M3A).
+//! Durable payment execution & inquiry worker driven by `domain::payment::orchestration` (A-M4A).
 //!
-//! Real provider, ledger (`C-002`), and outbox (`K-004`) adapters are injected
-//! by the caller; `main.rs` keeps production wiring gated on teammate crates.
+//! Real provider, inquiry authenticator, ledger (`C-002`), and outbox (`K-004`) adapters
+//! are injected by the caller; `main.rs` keeps production wiring gated on teammate crates.
 
 use std::fmt;
+use std::future::Future;
 
 use database::{
-    AttemptExecutionSnapshot, DbError, OutboxEnqueuerPort, PaymentRepository, SqlxLedgerTxPort,
+    DbError, OrchestrationLoadConfig, OutboxEnqueuerPort, PaymentRepository, SqlxLedgerTxPort,
 };
+use domain::payment::evidence::{InquiryAuthenticator, InquiryTimePolicy, verify_inquiry};
+use domain::payment::orchestration::{
+    CreditLookup, CreditPosting, InitiationObservation, InitiationPlan, InquiryPlan, InquiryResult,
+    JobKind, OrchestrationError, PaymentCommit, begin_initiation, begin_inquiry, finish_initiation,
+    finish_inquiry,
+};
+use domain::payment::recovery::{DispatchFailure, InquiryBackoff, RejectionPolicy};
 use domain::{
-    AccountId, AttemptId, AttemptStatus, Currency, EconomicEventId, EconomicEventIdentity,
-    EconomicEventKind, EvidenceId, EvidenceNamespace, InitiatePaymentCmd, InquirePaymentQuery,
-    JournalDirection, JournalEntryInput, JournalId, JournalLineInput, Money, NormalizedEvidence,
-    NormalizedOutcome, OperationId, OrderId, PortError, ProviderPort, TenantContext,
+    AccountId, EconomicEventIdentity, JournalDirection, JournalEntryInput, JournalId,
+    JournalLineInput, PortError, ProviderPort, TenantContext,
 };
+use domain::{InquirePaymentQuery, payment::evidence::InquiryObservation};
 use sqlx::{Postgres, Transaction, types::Uuid};
 
-fn to_domain_uuid(id: Uuid) -> domain::Uuid {
-    domain::Uuid::from_bytes(*id.as_bytes())
+/// Trusted transport that fetches raw signed inquiry bytes from the provider.
+/// Verification and claim decoding happen exclusively inside `verify_inquiry`.
+pub trait SignedInquiryTransport: Send + Sync {
+    fn fetch_signed_inquiry(
+        &self,
+        query: InquirePaymentQuery,
+    ) -> impl Future<Output = Result<Vec<u8>, PortError>> + Send;
 }
 
 #[derive(Debug, Clone)]
 pub struct WorkerConfig {
     pub worker_id: String,
     pub lease_seconds: i64,
-    pub retry_backoff_seconds: i64,
-    pub inquiry_delay_seconds: i64,
-    pub dispatch_timeout_ms: u64,
+    pub inquiry_initial_delay_secs: u64,
+    pub inquiry_max_delay_secs: u64,
+    pub inquiry_max_attempts: u32,
+    pub inquiry_max_age_secs: u64,
+    pub inquiry_max_future_skew_secs: u64,
+    pub load: OrchestrationLoadConfig,
 }
 
 impl Default for WorkerConfig {
@@ -34,9 +49,12 @@ impl Default for WorkerConfig {
         Self {
             worker_id: "worker-1".to_owned(),
             lease_seconds: 30,
-            retry_backoff_seconds: 5,
-            inquiry_delay_seconds: 5,
-            dispatch_timeout_ms: 5_000,
+            inquiry_initial_delay_secs: 5,
+            inquiry_max_delay_secs: 60,
+            inquiry_max_attempts: 5,
+            inquiry_max_age_secs: 300,
+            inquiry_max_future_skew_secs: 30,
+            load: OrchestrationLoadConfig::default(),
         }
     }
 }
@@ -44,22 +62,22 @@ impl Default for WorkerConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerRunOutcome {
     Idle,
-    Completed { job_id: Uuid, job_kind: String },
-    TransitionedToUnknown { job_id: Uuid, attempt_id: Uuid },
-    Rescheduled { job_id: Uuid, next_status: String },
+    Executed { job_id: Uuid, kind: JobKind },
 }
 
 #[derive(Debug)]
 pub enum WorkerError {
     Db(DbError),
-    Domain(String),
+    Orchestration(OrchestrationError),
+    Config(String),
 }
 
 impl fmt::Display for WorkerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Db(err) => write!(f, "database error: {err}"),
-            Self::Domain(msg) => write!(f, "domain error: {msg}"),
+            Self::Orchestration(err) => write!(f, "orchestration error: {err:?}"),
+            Self::Config(msg) => write!(f, "config error: {msg}"),
         }
     }
 }
@@ -72,23 +90,35 @@ impl From<DbError> for WorkerError {
     }
 }
 
-pub struct PaymentWorker<P, L, O> {
+impl From<OrchestrationError> for WorkerError {
+    fn from(value: OrchestrationError) -> Self {
+        Self::Orchestration(value)
+    }
+}
+
+pub struct PaymentWorker<P, I, A, L, O> {
     repo: PaymentRepository,
     provider: P,
+    inquiry_transport: I,
+    authenticator: A,
     ledger: L,
     outbox: O,
     config: WorkerConfig,
 }
 
-impl<P, L, O> PaymentWorker<P, L, O>
+impl<P, I, A, L, O> PaymentWorker<P, I, A, L, O>
 where
     P: ProviderPort,
+    I: SignedInquiryTransport,
+    A: InquiryAuthenticator + Send + Sync,
     L: SqlxLedgerTxPort,
     O: OutboxEnqueuerPort<Transaction<'static, Postgres>>,
 {
     pub fn new(
         repo: PaymentRepository,
         provider: P,
+        inquiry_transport: I,
+        authenticator: A,
         ledger: L,
         outbox: O,
         config: WorkerConfig,
@@ -96,6 +126,8 @@ where
         Self {
             repo,
             provider,
+            inquiry_transport,
+            authenticator,
             ledger,
             outbox,
             config,
@@ -103,353 +135,211 @@ where
     }
 
     pub async fn run_once(&self, ctx: &TenantContext) -> Result<WorkerRunOutcome, WorkerError> {
-        let Some(job) = self
+        let Some(orch) = self
             .repo
-            .claim_next_job(ctx, &self.config.worker_id, self.config.lease_seconds)
+            .claim_next_orchestration_job(
+                ctx,
+                &self.config.worker_id,
+                self.config.lease_seconds,
+                &self.config.load,
+            )
             .await?
         else {
             return Ok(WorkerRunOutcome::Idle);
         };
 
-        let snapshot = self.repo.get_attempt_snapshot(ctx, job.attempt_id).await?;
+        let kind = orch.lease.fence.job.kind;
+        match kind {
+            JobKind::Initiate | JobKind::RetryInitiation => {
+                match begin_initiation(orch.view(), orch.lease.fence, orch.lease, orch.now_sec)? {
+                    InitiationPlan::Commit(commit) => {
+                        self.execute_commit(ctx, &commit).await?;
+                    }
+                    InitiationPlan::Send { before_send, call } => {
+                        // 1. Persist durable send marker + version bump before any provider I/O.
+                        self.execute_commit(ctx, &before_send).await?;
 
-        match job.job_kind.as_str() {
-            "DISPATCH" => {
-                self.handle_dispatch(ctx, job.id, &job.lease_owner, job.lease_token, &snapshot)
-                    .await
+                        // 2. Refresh locked state & validate fence/version/deadline right before call.
+                        let fresh = self
+                            .repo
+                            .refresh_orchestration_context(
+                                ctx,
+                                orch.job_id,
+                                orch.lease.fence.generation.get(),
+                                &self.config.load,
+                            )
+                            .await?;
+                        let cmd =
+                            call.provider_command(fresh.lease, fresh.version, fresh.now_sec)?;
+                        let provider_res = self.provider.initiate_payment(cmd.clone()).await;
+
+                        // 3. Reload fresh state and execute finish_initiation commit.
+                        let after = self
+                            .repo
+                            .refresh_orchestration_context(
+                                ctx,
+                                orch.job_id,
+                                orch.lease.fence.generation.get(),
+                                &self.config.load,
+                            )
+                            .await?;
+                        let policy = RejectionPolicy {
+                            version: "v1",
+                            rules: &[],
+                        };
+                        let commit = match &provider_res {
+                            Ok(resp) => finish_initiation(
+                                after.view(),
+                                *call,
+                                after.lease,
+                                after.now_sec,
+                                policy,
+                                InitiationObservation::ProviderResponse(resp),
+                            )?,
+                            Err(PortError::ProviderRejected { code, .. }) => finish_initiation(
+                                after.view(),
+                                *call,
+                                after.lease,
+                                after.now_sec,
+                                policy,
+                                InitiationObservation::Failure(
+                                    DispatchFailure::AuthenticatedRejection(code),
+                                ),
+                            )?,
+                            Err(_) => finish_initiation(
+                                after.view(),
+                                *call,
+                                after.lease,
+                                after.now_sec,
+                                policy,
+                                InitiationObservation::Failure(DispatchFailure::Ambiguous),
+                            )?,
+                        };
+                        self.execute_commit(ctx, &commit).await?;
+                    }
+                }
             }
-            "INQUIRE" => {
-                self.handle_inquire(ctx, job.id, &job.lease_owner, job.lease_token, &snapshot)
-                    .await
-            }
-            other => {
-                let next_status = self
-                    .repo
-                    .reschedule_or_dead_letter(
-                        ctx,
-                        job.id,
-                        &job.lease_owner,
-                        job.lease_token,
-                        self.config.retry_backoff_seconds,
-                        &format!("unsupported job kind: {other}"),
-                    )
-                    .await?;
-                Ok(WorkerRunOutcome::Rescheduled {
-                    job_id: job.id,
-                    next_status,
-                })
-            }
-        }
-    }
-
-    async fn handle_dispatch(
-        &self,
-        ctx: &TenantContext,
-        job_id: Uuid,
-        lease_owner: &str,
-        lease_token: i64,
-        snapshot: &AttemptExecutionSnapshot,
-    ) -> Result<WorkerRunOutcome, WorkerError> {
-        if snapshot.attempt_status.blocks_provider_fallback() {
-            self.repo
-                .complete_job(ctx, job_id, lease_owner, lease_token)
-                .await?;
-            return Ok(WorkerRunOutcome::Completed {
-                job_id,
-                job_kind: "DISPATCH".to_owned(),
-            });
-        }
-
-        self.repo
-            .transition_attempt_status(
-                ctx,
-                &snapshot.attempt_id.to_string(),
-                AttemptStatus::Dispatched,
-                "worker_dispatch_started",
-            )
-            .await?;
-
-        let amount = Money::new(snapshot.amount_minor, Currency::Inr)
-            .map_err(|e| WorkerError::Domain(e.to_string()))?;
-        let cmd = InitiatePaymentCmd {
-            tenant: *ctx,
-            order_id: OrderId::new(to_domain_uuid(snapshot.order_id)),
-            attempt_id: AttemptId::new(to_domain_uuid(snapshot.attempt_id)),
-            operation_id: OperationId::new(to_domain_uuid(snapshot.operation_id)),
-            idempotency_key: format!("op:{}", snapshot.operation_id),
-            amount,
-            order_ref: snapshot.order_id.to_string(),
-            timeout_ms: self.config.dispatch_timeout_ms,
-        };
-
-        match self.provider.initiate_payment(cmd).await {
-            Ok(resp) if resp.is_final && resp.outcome == NormalizedOutcome::Succeeded => {
-                let evidence = NormalizedEvidence {
-                    evidence_id: EvidenceId::new(to_domain_uuid(snapshot.operation_id)),
-                    provider_credit_id: resp
-                        .provider_ref
-                        .unwrap_or_else(|| snapshot.operation_id.to_string()),
-                    namespace: EvidenceNamespace {
-                        provider: snapshot.provider_key.clone(),
-                        account_ref: "sandbox-default".to_owned(),
-                        mode: ctx.mode(),
-                    },
-                    outcome: resp.outcome,
-                    is_final: resp.is_final,
-                    amount,
-                    raw_sha256: resp.raw_sha256,
-                    raw_code: resp.raw_code,
-                    provider_timestamp_rfc3339: resp.provider_timestamp_rfc3339,
-                    observed_at_rfc3339: resp.observed_at_rfc3339,
-                };
-                self.confirm_and_complete(
-                    ctx,
-                    job_id,
-                    lease_owner,
-                    lease_token,
-                    snapshot,
-                    &evidence,
-                    "DISPATCH",
+            JobKind::Inquiry | JobKind::ReviewInquiry => {
+                let backoff = InquiryBackoff::new(
+                    self.config.inquiry_initial_delay_secs,
+                    self.config.inquiry_max_delay_secs,
+                    self.config.inquiry_max_attempts,
                 )
-                .await
-            }
-            Ok(resp) if resp.is_final && resp.outcome == NormalizedOutcome::Failed => {
-                self.repo
-                    .transition_attempt_status(
-                        ctx,
-                        &snapshot.attempt_id.to_string(),
-                        AttemptStatus::Failed,
-                        "provider_dispatch_failed",
-                    )
-                    .await?;
-                self.repo
-                    .complete_job(ctx, job_id, lease_owner, lease_token)
-                    .await?;
-                Ok(WorkerRunOutcome::Completed {
-                    job_id,
-                    job_kind: "DISPATCH".to_owned(),
-                })
-            }
-            Ok(resp) if resp.outcome == NormalizedOutcome::Unknown => {
-                self.repo
-                    .transition_to_unknown_and_enqueue_inquiry(
-                        ctx,
-                        snapshot.attempt_id,
-                        job_id,
-                        lease_owner,
-                        lease_token,
-                        self.config.inquiry_delay_seconds,
-                        "provider_returned_unknown",
-                    )
-                    .await?;
-                Ok(WorkerRunOutcome::TransitionedToUnknown {
-                    job_id,
-                    attempt_id: snapshot.attempt_id,
-                })
-            }
-            Ok(_) => {
-                self.repo
-                    .transition_attempt_status(
-                        ctx,
-                        &snapshot.attempt_id.to_string(),
-                        AttemptStatus::Pending,
-                        "provider_dispatch_pending",
-                    )
-                    .await?;
-                self.repo
-                    .complete_job(ctx, job_id, lease_owner, lease_token)
-                    .await?;
-                Ok(WorkerRunOutcome::Completed {
-                    job_id,
-                    job_kind: "DISPATCH".to_owned(),
-                })
-            }
-            Err(PortError::TemporarilyUnavailable(_)) => {
-                // Ambiguous dispatch error -> transition to UNKNOWN and enqueue INQUIRE; never redispatch.
-                self.repo
-                    .transition_to_unknown_and_enqueue_inquiry(
-                        ctx,
-                        snapshot.attempt_id,
-                        job_id,
-                        lease_owner,
-                        lease_token,
-                        self.config.inquiry_delay_seconds,
-                        "dispatch_temporarily_unavailable",
-                    )
-                    .await?;
-                Ok(WorkerRunOutcome::TransitionedToUnknown {
-                    job_id,
-                    attempt_id: snapshot.attempt_id,
-                })
-            }
-            Err(err) => {
-                let next_status = self
-                    .repo
-                    .reschedule_or_dead_letter(
-                        ctx,
-                        job_id,
-                        lease_owner,
-                        lease_token,
-                        self.config.retry_backoff_seconds,
-                        &err.to_string(),
-                    )
-                    .await?;
-                Ok(WorkerRunOutcome::Rescheduled {
-                    job_id,
-                    next_status,
-                })
+                .ok_or_else(|| WorkerError::Config("invalid inquiry backoff".to_owned()))?;
+
+                match begin_inquiry(
+                    orch.view(),
+                    orch.lease.fence,
+                    orch.lease,
+                    backoff,
+                    orch.now_sec,
+                )? {
+                    InquiryPlan::Commit(commit) => {
+                        self.execute_commit(ctx, &commit).await?;
+                    }
+                    InquiryPlan::Call(call) => {
+                        let raw_res = self
+                            .inquiry_transport
+                            .fetch_signed_inquiry(call.query.clone())
+                            .await;
+                        let after = self
+                            .repo
+                            .refresh_orchestration_context(
+                                ctx,
+                                orch.job_id,
+                                orch.lease.fence.generation.get(),
+                                &self.config.load,
+                            )
+                            .await?;
+
+                        let result = match raw_res {
+                            Ok(bytes) => InquiryResult::Observation(verify_inquiry(
+                                &self.authenticator,
+                                after.operation.expected(),
+                                InquiryTimePolicy {
+                                    now: after.now_sec,
+                                    max_age: self.config.inquiry_max_age_secs,
+                                    max_future_skew: self.config.inquiry_max_future_skew_secs,
+                                },
+                                &bytes,
+                            )),
+                            Err(_) => InquiryResult::TransportError,
+                        };
+
+                        let stored_claim = match &result {
+                            InquiryResult::Observation(Ok(InquiryObservation::Final(ev))) => {
+                                self.repo
+                                    .lookup_credit_claim(
+                                        ctx,
+                                        after.operation.expected(),
+                                        &ev.evidence().provider_credit_id,
+                                    )
+                                    .await?
+                            }
+                            _ => None,
+                        };
+                        let lookup = match &stored_claim {
+                            Some(stored) => CreditLookup::Claimed(&stored.claim),
+                            None if matches!(
+                                &result,
+                                InquiryResult::Observation(Ok(InquiryObservation::Final(_)))
+                            ) =>
+                            {
+                                CreditLookup::Unclaimed
+                            }
+                            None => CreditLookup::NotApplicable,
+                        };
+
+                        let commit = finish_inquiry(
+                            after.view(),
+                            call,
+                            after.lease,
+                            backoff,
+                            after.now_sec,
+                            result,
+                            lookup,
+                        )?;
+                        self.execute_commit(ctx, &commit).await?;
+                    }
+                }
             }
         }
-    }
 
-    async fn handle_inquire(
-        &self,
-        ctx: &TenantContext,
-        job_id: Uuid,
-        lease_owner: &str,
-        lease_token: i64,
-        snapshot: &AttemptExecutionSnapshot,
-    ) -> Result<WorkerRunOutcome, WorkerError> {
-        let query = InquirePaymentQuery {
-            tenant: *ctx,
-            attempt_id: AttemptId::new(to_domain_uuid(snapshot.attempt_id)),
-            operation_id: OperationId::new(to_domain_uuid(snapshot.operation_id)),
-            provider_ref: None,
-        };
-
-        match self.provider.inquire_payment(query).await {
-            Ok(ev) if ev.is_final && ev.outcome == NormalizedOutcome::Succeeded => {
-                self.confirm_and_complete(
-                    ctx,
-                    job_id,
-                    lease_owner,
-                    lease_token,
-                    snapshot,
-                    &ev,
-                    "INQUIRE",
-                )
-                .await
-            }
-            Ok(ev) if ev.is_final && ev.outcome == NormalizedOutcome::Failed => {
-                self.repo
-                    .transition_attempt_status(
-                        ctx,
-                        &snapshot.attempt_id.to_string(),
-                        AttemptStatus::Failed,
-                        "provider_inquiry_failed",
-                    )
-                    .await?;
-                self.repo
-                    .complete_job(ctx, job_id, lease_owner, lease_token)
-                    .await?;
-                Ok(WorkerRunOutcome::Completed {
-                    job_id,
-                    job_kind: "INQUIRE".to_owned(),
-                })
-            }
-            Ok(_) => {
-                let next_status = self
-                    .repo
-                    .reschedule_or_dead_letter(
-                        ctx,
-                        job_id,
-                        lease_owner,
-                        lease_token,
-                        self.config.inquiry_delay_seconds,
-                        "inquiry_still_non_final",
-                    )
-                    .await?;
-                Ok(WorkerRunOutcome::Rescheduled {
-                    job_id,
-                    next_status,
-                })
-            }
-            Err(err) => {
-                let next_status = self
-                    .repo
-                    .reschedule_or_dead_letter(
-                        ctx,
-                        job_id,
-                        lease_owner,
-                        lease_token,
-                        self.config.retry_backoff_seconds,
-                        &err.to_string(),
-                    )
-                    .await?;
-                Ok(WorkerRunOutcome::Rescheduled {
-                    job_id,
-                    next_status,
-                })
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn confirm_and_complete(
-        &self,
-        ctx: &TenantContext,
-        job_id: Uuid,
-        lease_owner: &str,
-        lease_token: i64,
-        snapshot: &AttemptExecutionSnapshot,
-        evidence: &NormalizedEvidence,
-        job_kind: &str,
-    ) -> Result<WorkerRunOutcome, WorkerError> {
-        let amount = Money::new(snapshot.amount_minor, Currency::Inr)
-            .map_err(|e| WorkerError::Domain(e.to_string()))?;
-        let op_uuid = to_domain_uuid(snapshot.operation_id);
-        let journal = JournalEntryInput {
-            journal_id: JournalId::new(op_uuid),
-            tenant: *ctx,
-            source_event: EconomicEventIdentity {
-                event_id: EconomicEventId::new(op_uuid),
-                tenant_id: ctx.tenant_id(),
-                mode: ctx.mode(),
-                kind: EconomicEventKind::PaymentCaptured,
-                template_version: 1,
-            },
-            lines: vec![
-                JournalLineInput {
-                    account_id: AccountId::from_bytes([
-                        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-                    ]),
-                    direction: JournalDirection::Debit,
-                    amount,
-                },
-                JournalLineInput {
-                    account_id: AccountId::from_bytes([
-                        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
-                    ]),
-                    direction: JournalDirection::Credit,
-                    amount,
-                },
-            ],
-        };
-        let payload = format!(
-            "{{\"intent_id\":\"{}\",\"attempt_id\":\"{}\",\"operation_id\":\"{}\",\"amount_minor\":{}}}",
-            snapshot.intent_id, snapshot.attempt_id, snapshot.operation_id, snapshot.amount_minor
-        );
-
-        self.repo
-            .confirm_verified_payment_tx(
-                ctx,
-                &snapshot.intent_id.to_string(),
-                &snapshot.attempt_id.to_string(),
-                evidence,
-                journal,
-                &payload,
-                &self.ledger,
-                &self.outbox,
-            )
-            .await?;
-
-        self.repo
-            .complete_job(ctx, job_id, lease_owner, lease_token)
-            .await?;
-
-        Ok(WorkerRunOutcome::Completed {
-            job_id,
-            job_kind: job_kind.to_owned(),
+        Ok(WorkerRunOutcome::Executed {
+            job_id: orch.job_id,
+            kind,
         })
+    }
+
+    async fn execute_commit(
+        &self,
+        ctx: &TenantContext,
+        commit: &PaymentCommit,
+    ) -> Result<(), WorkerError> {
+        self.repo
+            .execute_payment_commit(ctx, commit, build_test_journal, &self.ledger, &self.outbox)
+            .await?;
+        Ok(())
+    }
+}
+
+fn build_test_journal(credit: &CreditPosting, event: EconomicEventIdentity) -> JournalEntryInput {
+    let amount = credit.claim().amount;
+    JournalEntryInput {
+        journal_id: JournalId::new(event.event_id.as_uuid()),
+        tenant: credit.claim().payment.tenant,
+        source_event: event,
+        lines: vec![
+            JournalLineInput {
+                account_id: AccountId::from_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+                direction: JournalDirection::Debit,
+                amount,
+            },
+            JournalLineInput {
+                account_id: AccountId::from_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]),
+                direction: JournalDirection::Credit,
+                amount,
+            },
+        ],
     }
 }
