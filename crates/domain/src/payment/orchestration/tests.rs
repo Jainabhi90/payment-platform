@@ -90,6 +90,7 @@ fn target(history: RouteHistory<'_>) -> ReservationTarget<'_> {
         intent_id: IntentId::from_bytes([5; 16]),
         amount: request.amount,
         version: 0,
+        collection_held: false,
         history,
     }
 }
@@ -206,6 +207,7 @@ struct Store {
     intent: I,
     attempt: A,
     inquiry: InquiryProgress,
+    collection_held: bool,
     due: u64,
     job: Option<JobLease>,
     claims: Vec<CreditClaim>,
@@ -224,6 +226,7 @@ impl Store {
             intent: reservation.intent,
             attempt: reservation.attempt,
             inquiry: InquiryProgress::default(),
+            collection_held: false,
             due: START,
             job: Some(lease(reservation.job, 1, 130)),
             claims: vec![],
@@ -244,6 +247,7 @@ impl Store {
             active_attempt: Some(self.op.initiation().attempt_id),
             other_attempts: &[],
             fulfill_late: false,
+            collection_held: self.collection_held,
             inquiry: self.inquiry,
         }
     }
@@ -267,19 +271,17 @@ impl Store {
         now: u64,
         fault: Option<Fault>,
     ) -> Result<(), &'static str> {
-        let job = self.lease();
-        if command.guard.lease != job.fence
-            || command.guard.version.expected != self.version
-            || now >= job.expires_at
-            || command
-                .guard
-                .send_deadline
-                .is_some_and(|deadline| now >= deadline)
-        {
-            return Err("fence");
-        }
-
+        command
+            .validate_against(self.view(), self.lease(), now)
+            .map_err(|error| {
+                if error == CommitError::Guard {
+                    "fence"
+                } else {
+                    "invalid command"
+                }
+            })?;
         let mut next = self.clone();
+        next.collection_held |= command.hold_collection;
         next.version = command.guard.version.next;
         if let Some(value) = command.attempt {
             next.attempt = value;
@@ -311,7 +313,11 @@ impl Store {
                 return Err("claim");
             }
             let journal = journal(credit, u8::try_from(next.claims.len()).unwrap());
-            if !credit.accepts_journal(journal.source_event.event_id, 1, &journal) {
+            let binding = CreditBinding {
+                key: credit.key(),
+                event: journal.source_event,
+            };
+            if command.validate_ledger(binding, &journal).is_err() {
                 return Err("ledger");
             }
             next.journals.push(journal);
@@ -354,6 +360,7 @@ fn lease(job: JobKey, generation: u64, expires_at: u64) -> JobLease {
     JobLease {
         fence: LeaseFence {
             job,
+            job_id: crate::Uuid::from_bytes([21; 16]),
             generation: NonZeroU64::new(generation).unwrap(),
         },
         expires_at,
@@ -397,18 +404,20 @@ fn send_plan(store: &Store, now: u64) -> (Box<PaymentCommit>, InitiationCall) {
     (before_send, *call)
 }
 
-fn start_dispatch(store: &mut Store) -> InitiationCall {
-    let (marker, call) = send_plan(store, START);
+fn start_dispatch(store: &mut Store) -> InitiationReceipt {
+    let (_, premature) = send_plan(store, START);
     assert!(
-        call.provider_command(store.lease(), store.version, START)
+        premature
+            .authorize_send(store.view(), store.lease(), START)
             .is_err()
     );
+    let (marker, call) = send_plan(store, START);
     store.commit(&marker, START, None).unwrap();
-    assert_eq!(
-        call.provider_command(store.lease(), store.version, START),
-        Ok(store.op.initiation())
-    );
-    call
+    let (command, receipt) = call
+        .authorize_send(store.view(), store.lease(), START)
+        .unwrap();
+    assert_eq!(&command, store.op.initiation());
+    receipt
 }
 
 fn lost_response(store: &mut Store) {
@@ -433,9 +442,12 @@ fn inquiry_call(store: &Store, now: u64) -> InquiryCall {
     else {
         panic!("expected inquiry");
     };
-    assert_eq!(call.query.operation_id, store.op.initiation().operation_id);
-    assert_eq!(call.query.attempt_id, store.op.initiation().attempt_id);
-    call
+    assert_eq!(
+        call.query().operation_id,
+        store.op.initiation().operation_id
+    );
+    assert_eq!(call.query().attempt_id, store.op.initiation().attempt_id);
+    *call
 }
 
 fn final_command(
@@ -449,8 +461,14 @@ fn final_command(
         store
             .claims
             .iter()
-            .find(|claim| claim.provider_credit_id == provider_credit)
-            .map_or(CreditLookup::Unclaimed, CreditLookup::Claimed)
+            .zip(&store.journals)
+            .find(|(claim, _)| claim.provider_credit_id == provider_credit)
+            .map_or(CreditLookup::Unclaimed, |(claim, journal)| {
+                CreditLookup::Claimed {
+                    claim,
+                    event: journal.source_event,
+                }
+            })
     } else {
         CreditLookup::NotApplicable
     };
@@ -471,16 +489,12 @@ fn crashed_sender_is_fenced_and_recovery_posts_one_credit_through_rollback_and_r
     let mut store = Store::new(reservation());
     assert_eq!(store.op.route().chosen().provider_key, "bank-a");
     let old_call = start_dispatch(&mut store);
-    let recorded_send = old_call.command.clone();
+    let recorded_send = store.op.initiation().clone();
     let mut replacement = store.lease();
     replacement.fence.generation = NonZeroU64::new(2).unwrap();
     replacement.expires_at = 149;
     store.job = Some(replacement);
 
-    assert_eq!(
-        old_call.provider_command(replacement, store.version, 131),
-        Err(OrchestrationError::StaleLease)
-    );
     assert_eq!(
         finish_initiation(
             store.view(),
@@ -500,7 +514,7 @@ fn crashed_sender_is_fenced_and_recovery_posts_one_credit_through_rollback_and_r
     assert_eq!(recover.attempt, Some(A::Unknown));
     store.commit(&recover, 131, None).unwrap();
     assert_eq!(
-        inquiry_call(&store, 132).query.operation_id,
+        inquiry_call(&store, 132).query().operation_id,
         recorded_send.operation_id
     );
 
@@ -682,10 +696,10 @@ fn retry_job_uses_the_frozen_operation_once_and_never_promotes_an_initiation_hin
 
     let (marker, call) = send_plan(&store, 102);
     store.commit(&marker, 102, None).unwrap();
-    assert_eq!(
-        call.provider_command(store.lease(), store.version, 102),
-        Ok(store.op.initiation())
-    );
+    let (command, call) = call
+        .authorize_send(store.view(), store.lease(), 102)
+        .unwrap();
+    assert_eq!(&command, store.op.initiation());
     let provider_hint = NormalizedProviderResponse {
         outcome: NormalizedOutcome::Succeeded,
         is_final: true,
@@ -719,7 +733,7 @@ fn expiry_fences_a_send_marker_and_late_credit_still_posts_once() {
     let (marker, call) = send_plan(&unsent, DEADLINE - 1);
     assert_eq!(unsent.commit(&marker, DEADLINE, None), Err("fence"));
     assert!(
-        call.provider_command(unsent.lease(), unsent.version, DEADLINE)
+        call.authorize_send(unsent.view(), unsent.lease(), DEADLINE)
             .is_err()
     );
 
@@ -922,6 +936,9 @@ fn a_second_retry_code_escalates_to_inquiry_instead_of_scheduling_another_send()
 
     let (marker, retry_call) = send_plan(&store, 102);
     store.commit(&marker, 102, None).unwrap();
+    let (_, retry_call) = retry_call
+        .authorize_send(store.view(), store.lease(), 102)
+        .unwrap();
     let unknown = finish_initiation(
         store.view(),
         retry_call,
@@ -962,7 +979,16 @@ fn claimed_credit_owned_by_another_tenant_opens_review_without_posting() {
             102,
             1,
         ),
-        CreditLookup::Claimed(&claim),
+        CreditLookup::Claimed {
+            claim: &claim,
+            event: crate::EconomicEventIdentity {
+                event_id: event_id(77),
+                tenant_id: claim.payment.tenant.tenant_id(),
+                mode: claim.payment.tenant.mode(),
+                kind: EconomicEventKind::PaymentCaptured,
+                template_version: 1,
+            },
+        },
     )
     .unwrap();
     assert_eq!(
@@ -976,4 +1002,323 @@ fn claimed_credit_owned_by_another_tenant_opens_review_without_posting() {
     assert!(store.journals.is_empty());
     assert_eq!(store.intent, I::Processing);
     assert_eq!(store.attempt, A::Unknown);
+}
+
+#[test]
+fn fence_rejects_old_job_incarnation_saturated_tokens_and_expired_send_permits() {
+    let mut store = Store::new(reservation());
+    store.job.as_mut().unwrap().expires_at = DEADLINE + 10;
+    let (marker, old_call) = send_plan(&store, DEADLINE - 1);
+    let (_, expiring_call) = send_plan(&store, DEADLINE - 1);
+    store.commit(&marker, DEADLINE - 1, None).unwrap();
+    let mut replacement = store.lease();
+    replacement.fence.job_id = crate::Uuid::from_bytes([22; 16]);
+    assert_eq!(
+        old_call.authorize_send(store.view(), replacement, DEADLINE - 1),
+        Err(OrchestrationError::StaleLease)
+    );
+    assert_eq!(
+        expiring_call.authorize_send(store.view(), store.lease(), DEADLINE),
+        Err(OrchestrationError::InvalidState)
+    );
+    for token in [i64::MAX as u64, u64::MAX] {
+        replacement.fence.generation = NonZeroU64::new(token).unwrap();
+        assert_eq!(
+            begin_initiation(store.view(), replacement.fence, replacement, DEADLINE - 1),
+            Err(OrchestrationError::StaleLease)
+        );
+    }
+    let view = PaymentView {
+        version: i64::MAX as u64,
+        ..store.view()
+    };
+    let active = store.lease();
+    assert_eq!(
+        begin_initiation(view, active.fence, active, DEADLINE - 1),
+        Err(OrchestrationError::VersionExhausted)
+    );
+}
+
+#[test]
+fn inquire_result_is_rejected_if_authenticated_before_call_or_applied_after_freshness_window() {
+    let mut store = Store::new(reservation());
+    lost_response(&mut store);
+    for (issued, authenticated, finished) in [(103, 102, 103), (102, 102, 113), (102, 104, 103)] {
+        let result = finish_inquiry(
+            store.view(),
+            inquiry_call(&store, issued),
+            store.lease(),
+            backoff(),
+            finished,
+            observation(&store.op, NormalizedOutcome::Failed, "", authenticated, 1),
+            CreditLookup::NotApplicable,
+        )
+        .unwrap();
+        assert_eq!(
+            result.inquiry.unwrap().issue,
+            InquiryIssue::Rejected(EvidenceError::Timestamp)
+        );
+        assert!(result.intent.is_none() && result.evidence.is_none() && result.credit.is_none());
+        assert!(matches!(result.job, JobUpdate::DeferUntil(_)));
+        assert_eq!(result.validate_for(&store.op), Ok(()));
+    }
+}
+
+#[test]
+fn expiry_between_plan_and_commit_replans_capture_without_duplicate_ledger_or_paid_notice() {
+    let mut store = Store::new(reservation());
+    lost_response(&mut store);
+    store.job.as_mut().unwrap().expires_at = DEADLINE + 10;
+    let on_time = final_command(
+        &store,
+        DEADLINE - 1,
+        NormalizedOutcome::Succeeded,
+        "credit",
+        1,
+    );
+    assert_eq!(on_time.guard.capture_deadline, Some(DEADLINE));
+    let snapshot = store.clone();
+    assert_eq!(store.commit(&on_time, DEADLINE, None), Err("fence"));
+    assert_eq!(store, snapshot);
+    let late = final_command(&store, DEADLINE, NormalizedOutcome::Succeeded, "credit", 2);
+    assert_eq!(
+        on_time.credit.as_ref().unwrap().key(),
+        late.credit.as_ref().unwrap().key()
+    );
+    assert_eq!(late.outbox.unwrap().notice, PaymentNotice::ReviewOpened);
+    store.commit(&late, DEADLINE, None).unwrap();
+    assert_eq!(store.claims.len(), 1);
+    assert_eq!(store.journals.len(), 1);
+}
+
+#[test]
+fn unexpected_credit_after_definitive_failure_holds_fallback_without_reopening_attempt() {
+    let mut store = Store::new(reservation());
+    lost_response(&mut store);
+    let failed = final_command(&store, 102, NormalizedOutcome::Failed, "", 1);
+    store.commit(&failed, 102, None).unwrap();
+    store.set_review_job(1, 103);
+    let credit = final_command(&store, 103, NormalizedOutcome::Succeeded, "unexpected", 2);
+    assert_eq!(
+        credit.credit.as_ref().unwrap().disposition(),
+        CreditDisposition::Unexpected
+    );
+    assert!(credit.hold_collection);
+    store.commit(&credit, 103, None).unwrap();
+    assert_eq!((store.attempt, store.intent), (A::Failed, I::Failed));
+    let prior = [PriorRoute {
+        status: A::Failed,
+        provider_key: "bank-a",
+        attempt_id: store.op.initiation().attempt_id,
+        operation_id: store.op.initiation().operation_id,
+    }];
+    let req = RouteRequest {
+        attempt_id: AttemptId::from_bytes([40; 16]),
+        operation_id: crate::OperationId::from_bytes([41; 16]),
+        ..route_request()
+    };
+    let history = RouteHistory {
+        order: store.order,
+        intent: store.intent,
+        prior: &prior,
+    };
+    let state = ReservationTarget {
+        version: store.version,
+        collection_held: store.collection_held,
+        ..target(history)
+    };
+    assert_eq!(
+        reserve_payment(
+            state,
+            req,
+            details(),
+            &policy(),
+            &[candidate("bank-b")],
+            104
+        ),
+        Err(OrchestrationError::CollectionHeld)
+    );
+}
+
+#[test]
+fn capture_command_rejects_missing_substituted_or_mismatched_transaction_effects() {
+    let mut store = Store::new(reservation());
+    lost_response(&mut store);
+    type Change = fn(&mut PaymentCommit);
+    let cases: [(CommitError, Change); 10] = [
+        (CommitError::Guard, |c| c.guard.version.next += 1),
+        (CommitError::Guard, |c| {
+            c.guard.lease.job.operation_id = crate::OperationId::from_bytes([71; 16])
+        }),
+        (CommitError::Job, |c| c.job = JobUpdate::RecordSend),
+        (CommitError::Evidence, |c| c.evidence = None),
+        (CommitError::Evidence, |c| c.credit = None),
+        (CommitError::Credit, |c| c.intent = None),
+        (CommitError::Credit, |c| c.guard.capture_deadline = None),
+        (CommitError::Credit, |c| c.hold_collection = true),
+        (CommitError::Outbox, |c| c.outbox = None),
+        (CommitError::Outbox, |c| {
+            c.outbox.as_mut().unwrap().notice = PaymentNotice::ReviewOpened
+        }),
+    ];
+    for (error, mutate) in cases {
+        let mut command = final_command(&store, 102, NormalizedOutcome::Succeeded, "credit", 1);
+        mutate(&mut command);
+        assert_eq!(command.validate_for(&store.op), Err(error));
+    }
+    let command = final_command(&store, 102, NormalizedOutcome::Succeeded, "credit", 1);
+    let credit = command.credit.as_ref().unwrap();
+    let valid = journal(credit, 21);
+    let binding = CreditBinding {
+        key: credit.key(),
+        event: valid.source_event,
+    };
+    assert!(command.validate_ledger(binding, &valid).is_ok());
+    assert_eq!(
+        command.validate_ledger(
+            CreditBinding {
+                key: CreditKey {
+                    provider_credit_id: "another-credit",
+                    ..binding.key
+                },
+                ..binding
+            },
+            &valid
+        ),
+        Err(CommitError::Ledger)
+    );
+    assert_eq!(
+        command.validate_ledger(binding, &journal(credit, 22)),
+        Err(CommitError::Ledger)
+    );
+    assert!(
+        credit
+            .economic_event(
+                EconomicEventId::new(store.op.initiation().operation_id.as_uuid()),
+                1
+            )
+            .is_none()
+    );
+}
+
+#[test]
+fn same_ids_and_revision_cannot_rebind_the_frozen_provider_operation() {
+    let mut store = Store::new(reservation());
+    let (marker, call) = send_plan(&store, START);
+    store.commit(&marker, START, None).unwrap();
+    let changed = PaymentOperation::from_frozen(
+        store.op.intent_id,
+        store.op.route().clone(),
+        InitiationDetails {
+            idempotency_key: "changed-key".into(),
+            ..details()
+        },
+    )
+    .unwrap();
+    let altered = PaymentView {
+        operation: &changed,
+        ..store.view()
+    };
+    assert_eq!(
+        call.authorize_send(altered, store.lease(), START),
+        Err(OrchestrationError::StaleOperation)
+    );
+}
+
+#[test]
+fn finality_matrix_never_posts_unverified_or_held_collection_as_paid() {
+    use NormalizedOutcome::{Failed, Succeeded};
+
+    let store = Store::new(reservation());
+    let current = lease(store.op.job(JobKind::ReviewInquiry), 1, DEADLINE + 10);
+    for attempt in [
+        A::Created,
+        A::Dispatched,
+        A::Pending,
+        A::Unknown,
+        A::Failed,
+        A::Succeeded,
+    ] {
+        for intent in [
+            I::Unpaid,
+            I::Processing,
+            I::ActionRequired,
+            I::Failed,
+            I::Paid,
+        ] {
+            for status in [OrderStatus::Open, OrderStatus::Expired, OrderStatus::Closed] {
+                for active in [false, true] {
+                    for collection_held in [false, true] {
+                        for fulfill_late in [false, true] {
+                            for outcome in [Failed, Succeeded] {
+                                let credit_id = if outcome == Succeeded { "credit" } else { "" };
+                                let InquiryResult::Observation(Ok(InquiryObservation::Final(
+                                    evidence,
+                                ))) = observation(&store.op, outcome, credit_id, START, 1)
+                                else {
+                                    panic!("verified fixture");
+                                };
+                                let view = PaymentView {
+                                    order: OrderWindow {
+                                        status,
+                                        expires_at: DEADLINE,
+                                    },
+                                    attempt,
+                                    intent,
+                                    collection_held,
+                                    fulfill_late,
+                                    active_attempt: active
+                                        .then_some(store.op.initiation().attempt_id),
+                                    ..store.view()
+                                };
+                                let lookup = if outcome == Succeeded {
+                                    CreditLookup::Unclaimed
+                                } else {
+                                    CreditLookup::NotApplicable
+                                };
+                                let command =
+                                    apply_final(view, current.fence, START, evidence, lookup)
+                                        .unwrap();
+                                assert_eq!(command.validate_against(view, current, START), Ok(()));
+                                let collecting = active
+                                    && matches!(intent, I::Processing | I::ActionRequired)
+                                    && matches!(attempt, A::Dispatched | A::Pending | A::Unknown);
+                                let captured = outcome == Succeeded
+                                    && collecting
+                                    && !collection_held
+                                    && status != OrderStatus::Closed;
+                                let failed = outcome == Failed && collecting;
+                                assert_eq!(
+                                    command.intent,
+                                    if captured {
+                                        Some(I::Paid)
+                                    } else if failed {
+                                        Some(I::Failed)
+                                    } else {
+                                        None
+                                    }
+                                );
+                                let paid_notice = command
+                                    .outbox
+                                    .is_some_and(|outbox| outbox.notice == PaymentNotice::Paid);
+                                assert_eq!(
+                                    paid_notice,
+                                    captured && (status == OrderStatus::Open || fulfill_late)
+                                );
+                                assert_eq!(command.credit.is_some(), outcome == Succeeded);
+                                assert_eq!(
+                                    command.hold_collection,
+                                    outcome == Succeeded && !captured && intent != I::Paid
+                                );
+                                assert_eq!(
+                                    command.failure == Some(FailureProof::VerifiedNoCredit),
+                                    failed
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

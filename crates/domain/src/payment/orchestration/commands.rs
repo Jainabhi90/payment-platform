@@ -2,8 +2,8 @@ use std::{collections::BTreeSet, num::NonZeroU64};
 
 use crate::{
     AttemptId, AttemptStatus, EconomicEventId, EconomicEventIdentity, EconomicEventKind,
-    EvidenceNamespace, IntentId, IntentStatus, JournalDirection, JournalEntryInput, OperationId,
-    TenantContext,
+    EvidenceNamespace, IntentId, IntentStatus, JournalDirection, JournalEntryInput,
+    NormalizedOutcome, OperationId, OrderStatus, TenantContext, Uuid,
 };
 
 use super::super::{
@@ -11,6 +11,7 @@ use super::super::{
     evidence::{EvidenceError, VerifiedFinalInquiry},
     recovery::{CreditClaim, RecoveryReview},
 };
+use super::{PaymentOperation, PaymentView};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum JobKind {
@@ -32,6 +33,8 @@ pub struct JobKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LeaseFence {
     pub job: JobKey,
+    /// Database job row ID, which distinguishes a replacement row with a restarted token.
+    pub job_id: Uuid,
     pub generation: NonZeroU64,
 }
 
@@ -56,6 +59,8 @@ pub struct CommitGuard {
     pub version: VersionStep,
     /// The database clock must be strictly before this deadline for a send marker.
     pub send_deadline: Option<u64>,
+    /// An on-time capture must be replanned if expiry wins before commit.
+    pub capture_deadline: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,7 +162,11 @@ impl CreditPosting {
         event_id: EconomicEventId,
         template_version: u32,
     ) -> Option<EconomicEventIdentity> {
-        if event_id.as_uuid().is_nil() || template_version == 0 {
+        if event_id.as_uuid().is_nil()
+            || event_id.as_uuid() == self.claim.payment.operation_id.as_uuid()
+            || template_version == 0
+            || i32::try_from(template_version).is_err()
+        {
             return None;
         }
         let tenant = self.claim.payment.tenant;
@@ -229,5 +238,303 @@ pub struct PaymentCommit {
     pub review: Option<ReviewReason>,
     pub outbox: Option<PaymentOutbox>,
     pub inquiry: Option<InquiryUpdate>,
+    pub hold_collection: bool,
+    pub failure: Option<FailureProof>,
     pub job: JobUpdate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureProof {
+    ProvenUnsent,
+    VerifiedNoCredit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitError {
+    Guard,
+    Job,
+    Evidence,
+    Credit,
+    Outbox,
+    Ledger,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CreditBinding<'a> {
+    pub key: CreditKey<'a>,
+    pub event: EconomicEventIdentity,
+}
+
+pub(super) fn valid_credit_identity(claim: &CreditClaim, event: EconomicEventIdentity) -> bool {
+    let tenant = claim.payment.tenant;
+    !event.event_id.as_uuid().is_nil()
+        && event.event_id.as_uuid() != claim.payment.operation_id.as_uuid()
+        && event.tenant_id == tenant.tenant_id()
+        && event.mode == tenant.mode()
+        && matches!(
+            event.kind,
+            EconomicEventKind::PaymentCaptured | EconomicEventKind::PaymentExcessCredit
+        )
+        && event.template_version > 0
+        && i32::try_from(event.template_version).is_ok()
+}
+
+impl CommitGuard {
+    /// The transaction also compares the locked job row and verifies that its lease is unexpired.
+    pub fn permits_at(self, now: u64) -> bool {
+        self.send_deadline.is_none_or(|deadline| now < deadline)
+            && self.capture_deadline.is_none_or(|deadline| now < deadline)
+    }
+}
+
+impl PaymentCommit {
+    /// Run in the transaction using the locked aggregate, current leased job and database clock.
+    pub fn validate_against(
+        &self,
+        view: PaymentView<'_>,
+        current: JobLease,
+        now: u64,
+    ) -> Result<(), CommitError> {
+        self.validate_for(view.operation)?;
+        let guard = self.guard;
+        if guard.lease != current.fence
+            || guard.version.expected != view.version
+            || now >= current.expires_at
+            || !guard.permits_at(now)
+            || [guard.send_deadline, guard.capture_deadline]
+                .into_iter()
+                .flatten()
+                .any(|deadline| deadline != view.order.expires_at)
+        {
+            return Err(CommitError::Guard);
+        }
+        if self.job == JobUpdate::RecordSend
+            && (current.send_started
+                || view.collection_held
+                || view.active_attempt != Some(current.fence.job.attempt_id)
+                || view.intent != IntentStatus::Processing
+                || view.order.at(now) != OrderStatus::Open
+                || !super::super::all_attempts_retired(view.other_attempts)
+                || view.attempt
+                    != if current.fence.job.kind == JobKind::Initiate {
+                        AttemptStatus::Created
+                    } else {
+                        AttemptStatus::Dispatched
+                    })
+        {
+            return Err(CommitError::Job);
+        }
+        if self
+            .evidence
+            .as_ref()
+            .is_some_and(|evidence| !evidence.fresh_at(now))
+        {
+            return Err(CommitError::Evidence);
+        }
+        if self.credit.as_ref().is_some_and(|posting| {
+            matches!(posting.disposition(), CreditDisposition::Captured { .. })
+        }) {
+            let current_order = view.order.at(now);
+            let late_credit = current_order == OrderStatus::Expired;
+            let eligible_for_fulfilment = !late_credit || view.fulfill_late;
+            let next = if eligible_for_fulfilment {
+                OrderStatus::Closed
+            } else {
+                OrderStatus::Expired
+            };
+            if current_order == OrderStatus::Closed
+                || view.collection_held
+                || self.order != Some(OrderTransition { next, late_credit })
+                || view.active_attempt != Some(current.fence.job.attempt_id)
+                || !super::super::is_collecting(view.intent)
+            {
+                return Err(CommitError::Credit);
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate the complete plan against the locked operation before writing any effects.
+    pub fn validate_for(&self, operation: &PaymentOperation) -> Result<(), CommitError> {
+        let guard = self.guard;
+        let job = guard.lease.job;
+        if guard.intent_id != operation.intent_id
+            || guard.lease.job_id.is_nil()
+            || i64::try_from(guard.lease.generation.get()).map_or(true, |token| token == i64::MAX)
+            || job != operation.job(job.kind)
+            || guard.version.expected.checked_add(1) != Some(guard.version.next)
+            || i64::try_from(guard.version.next).is_err()
+        {
+            return Err(CommitError::Guard);
+        }
+        let is_send = self.job == JobUpdate::RecordSend;
+        if is_send != guard.send_deadline.is_some()
+            || (is_send && !matches!(job.kind, JobKind::Initiate | JobKind::RetryInitiation))
+            || (is_send
+                && (self.attempt
+                    != (job.kind == JobKind::Initiate).then_some(AttemptStatus::Dispatched)
+                    || self.intent.is_some()
+                    || self.order.is_some()
+                    || self.evidence.is_some()
+                    || self.inquiry.is_some()
+                    || self.hold_collection
+                    || self.review.is_some()))
+            || (matches!(self.job, JobUpdate::ReplaceWith {key, ..}
+                if key != operation.job(key.kind)
+                    || !matches!(key.kind, JobKind::RetryInitiation | JobKind::Inquiry)
+                    || !matches!(job.kind, JobKind::Initiate | JobKind::RetryInitiation)
+                    || (key.kind == JobKind::RetryInitiation && job.kind != JobKind::Initiate)))
+            || (matches!(self.job, JobUpdate::DeferUntil(_))
+                && !matches!(job.kind, JobKind::Inquiry | JobKind::ReviewInquiry))
+        {
+            return Err(CommitError::Job);
+        }
+
+        let evidence = self.evidence.as_deref();
+        if evidence.is_some_and(|verified| {
+            !verified.matches_expected(operation.expected())
+                || self.job != JobUpdate::Finish
+                || !matches!(job.kind, JobKind::Inquiry | JobKind::ReviewInquiry)
+        }) {
+            return Err(CommitError::Evidence);
+        }
+        match self.failure {
+            Some(FailureProof::VerifiedNoCredit)
+                if !evidence.is_some_and(|e| e.evidence().outcome == NormalizedOutcome::Failed) =>
+            {
+                return Err(CommitError::Evidence);
+            }
+            Some(FailureProof::ProvenUnsent)
+                if evidence.is_some() || job.kind != JobKind::Initiate =>
+            {
+                return Err(CommitError::Evidence);
+            }
+            _ => {}
+        }
+        let contradictory = matches!(self.review, Some(ReviewReason::ContradictoryInquiry(_)));
+        if contradictory && evidence.is_none()
+            || (evidence.is_some()
+                && !contradictory
+                && self.credit.is_none()
+                && self.failure != Some(FailureProof::VerifiedNoCredit))
+            || (self.failure.is_some() && (self.job != JobUpdate::Finish || self.review.is_some()))
+            || (self.credit.is_none()
+                && self.order.is_some_and(|order| {
+                    order.next != OrderStatus::Expired
+                        || order.late_credit
+                        || self.failure != Some(FailureProof::ProvenUnsent)
+                }))
+        {
+            return Err(CommitError::Evidence);
+        }
+
+        if self.failure.is_some() != (self.intent == Some(IntentStatus::Failed))
+            || self.failure.is_some() != (self.attempt == Some(AttemptStatus::Failed))
+        {
+            return Err(CommitError::Evidence);
+        }
+
+        let notice = if let Some(posting) = &self.credit {
+            let e = evidence.ok_or(CommitError::Evidence)?;
+            let claim = posting.claim();
+            if e.evidence().outcome != NormalizedOutcome::Succeeded
+                || claim.payment != *e.payment()
+                || claim.namespace != e.evidence().namespace
+                || claim.provider_credit_id != e.evidence().provider_credit_id
+                || claim.amount != e.evidence().amount
+                || self.failure.is_some()
+                || self.review.is_some()
+            {
+                return Err(CommitError::Credit);
+            }
+            match posting.disposition() {
+                CreditDisposition::Captured {
+                    eligible_for_fulfilment,
+                } => {
+                    let order = self.order.ok_or(CommitError::Credit)?;
+                    if self.intent != Some(IntentStatus::Paid)
+                        || self.attempt != Some(AttemptStatus::Succeeded)
+                        || eligible_for_fulfilment != (order.next == OrderStatus::Closed)
+                        || (!eligible_for_fulfilment
+                            && (order.next != OrderStatus::Expired || !order.late_credit))
+                        || guard.capture_deadline.is_some() == order.late_credit
+                        || self.hold_collection
+                    {
+                        return Err(CommitError::Credit);
+                    }
+                    if eligible_for_fulfilment {
+                        PaymentNotice::Paid
+                    } else {
+                        PaymentNotice::ReviewOpened
+                    }
+                }
+                CreditDisposition::Excess | CreditDisposition::Unexpected => {
+                    if self.intent.is_some()
+                        || self.order.is_some()
+                        || guard.capture_deadline.is_some()
+                        || self.hold_collection
+                            != (posting.disposition() == CreditDisposition::Unexpected)
+                        || (posting.disposition() == CreditDisposition::Unexpected
+                            && self.attempt.is_some())
+                        || self
+                            .attempt
+                            .is_some_and(|status| status != AttemptStatus::Succeeded)
+                    {
+                        return Err(CommitError::Credit);
+                    }
+                    PaymentNotice::ReviewOpened
+                }
+            }
+        } else {
+            if self.intent == Some(IntentStatus::Paid)
+                || self.attempt == Some(AttemptStatus::Succeeded)
+                || guard.capture_deadline.is_some()
+                || self.hold_collection
+                    != (self.review
+                        == Some(ReviewReason::ContradictoryInquiry(
+                            RecoveryReview::CreditOwnedElsewhere,
+                        )))
+            {
+                return Err(CommitError::Credit);
+            }
+            let expected = if self.failure.is_some() {
+                Some(PaymentNotice::Failed)
+            } else if self.review.is_some() {
+                Some(PaymentNotice::ReviewOpened)
+            } else {
+                None
+            };
+            return self.check_outbox(operation, expected);
+        };
+        self.check_outbox(operation, Some(notice))
+    }
+
+    fn check_outbox(
+        &self,
+        operation: &PaymentOperation,
+        notice: Option<PaymentNotice>,
+    ) -> Result<(), CommitError> {
+        if self.outbox == notice.map(|notice| operation.outbox(self.guard.version.next, notice)) {
+            Ok(())
+        } else {
+            Err(CommitError::Outbox)
+        }
+    }
+
+    /// Called in the same transaction after locking/creating the immutable credit-event binding.
+    pub fn validate_ledger(
+        &self,
+        binding: CreditBinding<'_>,
+        journal: &JournalEntryInput,
+    ) -> Result<(), CommitError> {
+        let posting = self.credit.as_ref().ok_or(CommitError::Credit)?;
+        let event = binding.event;
+        if binding.key != posting.key()
+            || journal.source_event != event
+            || !posting.accepts_journal(event.event_id, event.template_version, journal)
+        {
+            return Err(CommitError::Ledger);
+        }
+        Ok(())
+    }
 }

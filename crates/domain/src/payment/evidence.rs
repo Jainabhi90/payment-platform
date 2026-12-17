@@ -93,6 +93,8 @@ pub struct VerifiedFinalInquiry {
     evidence: NormalizedEvidence,
     source: String,
     key_id: String,
+    time: InquiryTimePolicy,
+    signed_at: u64,
 }
 
 impl VerifiedFinalInquiry {
@@ -102,6 +104,16 @@ impl VerifiedFinalInquiry {
 
     pub fn evidence(&self) -> &NormalizedEvidence {
         &self.evidence
+    }
+
+    pub(super) fn usable_for_call(&self, issued_at: u64, now: u64) -> bool {
+        self.time.now >= issued_at && self.signed_at >= issued_at && self.fresh_at(now)
+    }
+
+    pub(super) fn fresh_at(&self, now: u64) -> bool {
+        self.time.now <= now
+            && now.saturating_sub(self.signed_at) <= self.time.max_age
+            && self.signed_at.saturating_sub(now) <= self.time.max_future_skew
     }
 
     pub(super) fn matches_expected(&self, expected: &ExpectedInquiry) -> bool {
@@ -218,5 +230,7 @@ pub fn verify_inquiry(
         evidence: claims.evidence,
         source: claims.source,
         key_id: claims.key_id,
+        time,
+        signed_at: claims.signed_at,
     })))
 }
