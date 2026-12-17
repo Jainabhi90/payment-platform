@@ -4,9 +4,9 @@ mod commands;
 pub use commands::*;
 
 use crate::{
-    AttemptId, AttemptStatus as A, InitiatePaymentCmd, InquirePaymentQuery, IntentId,
-    IntentStatus as I, Money, NormalizedOutcome, NormalizedProviderResponse, OrderId, OrderStatus,
-    TenantContext,
+    AttemptId, AttemptStatus as A, EconomicEventIdentity, InitiatePaymentCmd, InquirePaymentQuery,
+    IntentId, IntentStatus as I, Money, NormalizedOutcome, NormalizedProviderResponse, OrderId,
+    OrderStatus, TenantContext,
 };
 
 use super::{
@@ -35,6 +35,8 @@ pub enum OrchestrationError {
     StaleOperation,
     VersionExhausted,
     MissingCreditLookup,
+    InvalidCreditBinding,
+    CollectionHeld,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,6 +143,7 @@ pub struct ReservationTarget<'a> {
     pub intent_id: IntentId,
     pub amount: Money,
     pub version: u64,
+    pub collection_held: bool,
     pub history: RouteHistory<'a>,
 }
 
@@ -170,6 +173,9 @@ pub fn reserve_payment(
     {
         return Err(OrchestrationError::ScopeMismatch);
     }
+    if target.collection_held {
+        return Err(OrchestrationError::CollectionHeld);
+    }
     let version = version_step(target.version)?;
     let route = select_route(request, policy, target.history, candidates, now)
         .map_err(OrchestrationError::Route)?;
@@ -195,42 +201,52 @@ pub struct PaymentView<'a> {
     pub active_attempt: Option<AttemptId>,
     pub other_attempts: &'a [A],
     pub fulfill_late: bool,
+    pub collection_held: bool,
     pub inquiry: InquiryProgress,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 struct Ticket {
     fence: LeaseFence,
-    intent_id: IntentId,
+    operation: PaymentOperation,
     version: u64,
+    issued_at: u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct InitiationCall {
-    command: InitiatePaymentCmd,
     ticket: Ticket,
     send_deadline: u64,
 }
 
+/// Only a consumed send permit can produce a completion receipt for this operation.
+#[derive(Debug, PartialEq, Eq)]
+pub struct InitiationReceipt(Ticket);
+
 impl InitiationCall {
-    /// Call only after the send marker commits and as close to provider I/O as possible.
-    pub fn provider_command(
-        &self,
+    /// After committing the marker, reload the state and consume the permit immediately before I/O.
+    pub fn authorize_send(
+        self,
+        view: PaymentView<'_>,
         current: JobLease,
-        current_version: u64,
         now: u64,
-    ) -> Result<&InitiatePaymentCmd, OrchestrationError> {
-        if current.fence != self.ticket.fence || now >= current.expires_at || !current.send_started
-        {
+    ) -> Result<(InitiatePaymentCmd, InitiationReceipt), OrchestrationError> {
+        complete_call(view, &self.ticket, current, now)?;
+        if !current.send_started {
             return Err(OrchestrationError::StaleLease);
         }
-        if current_version != self.ticket.version {
-            return Err(OrchestrationError::StaleOperation);
-        }
-        if now >= self.send_deadline {
+        if now >= self.send_deadline
+            || view.order.at(now) != OrderStatus::Open
+            || view.collection_held
+            || view.attempt != A::Dispatched
+            || view.intent != I::Processing
+            || view.active_attempt != Some(self.ticket.fence.job.attempt_id)
+            || !super::all_attempts_retired(view.other_attempts)
+        {
             return Err(OrchestrationError::InvalidState);
         }
-        Ok(&self.command)
+        let command = self.ticket.operation.initiation.clone();
+        Ok((command, InitiationReceipt(self.ticket)))
     }
 }
 
@@ -257,7 +273,7 @@ pub fn begin_initiation(
     }
     let active = view.active_attempt == Some(held.job.attempt_id)
         && matches!(view.intent, I::Processing | I::ActionRequired);
-    if current.send_started || !active {
+    if current.send_started || !active || view.collection_held {
         let command = if view.attempt == A::Dispatched {
             mark_unknown(view, held, now)?
         } else {
@@ -304,12 +320,12 @@ pub fn begin_initiation(
     before_send.guard.send_deadline = Some(view.order.expires_at);
     Ok(InitiationPlan::Send {
         call: Box::new(InitiationCall {
-            command: view.operation.initiation.clone(),
             send_deadline: view.order.expires_at,
             ticket: Ticket {
                 fence: held,
-                intent_id: view.operation.intent_id,
+                operation: view.operation.clone(),
                 version: before_send.guard.version.next,
+                issued_at: now,
             },
         }),
         before_send: Box::new(before_send),
@@ -324,13 +340,13 @@ pub enum InitiationObservation<'a> {
 
 pub fn finish_initiation(
     view: PaymentView<'_>,
-    call: InitiationCall,
+    receipt: InitiationReceipt,
     current: JobLease,
     now: u64,
     policy: RejectionPolicy<'_>,
     observation: InitiationObservation<'_>,
 ) -> Result<PaymentCommit, OrchestrationError> {
-    let held = complete_call(view, call.ticket, current, now)?;
+    let held = complete_call(view, &receipt.0, current, now)?;
     if view.attempt != A::Dispatched
         || !current.send_started
         || view.active_attempt != Some(held.job.attempt_id)
@@ -364,7 +380,9 @@ pub fn finish_initiation(
         other_attempts: view.other_attempts,
     };
     match classify_dispatch_failure(target, &view.operation.route, policy, failure) {
-        DispatchDecision::RetrySameOperation if held.job.kind == JobKind::Initiate => {
+        DispatchDecision::RetrySameOperation
+            if held.job.kind == JobKind::Initiate && !view.collection_held =>
+        {
             commit(view, held, replace_job(view, JobKind::RetryInitiation, now))
         }
         DispatchDecision::RetireUnsent if held.job.kind == JobKind::Initiate => {
@@ -385,13 +403,19 @@ pub fn finish_initiation(
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct InquiryCall {
-    pub query: InquirePaymentQuery,
+    query: InquirePaymentQuery,
     ticket: Ticket,
+}
+
+impl InquiryCall {
+    pub fn query(&self) -> &InquirePaymentQuery {
+        &self.query
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum InquiryPlan {
-    Call(InquiryCall),
+    Call(Box<InquiryCall>),
     Commit(Box<PaymentCommit>),
 }
 
@@ -408,7 +432,7 @@ pub fn begin_inquiry(
     }
     let command = match inquiry_schedule(view, held.job.kind, view.inquiry, backoff, now) {
         InquirySchedule::InquireOriginal => {
-            return Ok(InquiryPlan::Call(InquiryCall {
+            return Ok(InquiryPlan::Call(Box::new(InquiryCall {
                 query: InquirePaymentQuery {
                     tenant: held.job.tenant,
                     attempt_id: held.job.attempt_id,
@@ -417,10 +441,11 @@ pub fn begin_inquiry(
                 },
                 ticket: Ticket {
                     fence: held,
-                    intent_id: view.operation.intent_id,
+                    operation: view.operation.clone(),
                     version: view.version,
+                    issued_at: now,
                 },
-            }));
+            })));
         }
         InquirySchedule::Stop => commit(view, held, JobUpdate::Finish)?,
         InquirySchedule::WaitUntil(at) => commit(view, held, JobUpdate::DeferUntil(at))?,
@@ -440,7 +465,10 @@ pub enum InquiryResult {
 pub enum CreditLookup<'a> {
     NotApplicable,
     Unclaimed,
-    Claimed(&'a CreditClaim),
+    Claimed {
+        claim: &'a CreditClaim,
+        event: EconomicEventIdentity,
+    },
 }
 
 pub fn finish_inquiry(
@@ -452,10 +480,19 @@ pub fn finish_inquiry(
     result: InquiryResult,
     credit_lookup: CreditLookup<'_>,
 ) -> Result<PaymentCommit, OrchestrationError> {
-    let held = complete_call(view, call.ticket, current, now)?;
-    if let InquiryResult::Observation(Ok(InquiryObservation::Final(evidence))) = result {
-        return apply_final(view, held, now, evidence, credit_lookup);
-    }
+    let held = complete_call(view, &call.ticket, current, now)?;
+    let result = if let InquiryResult::Observation(Ok(InquiryObservation::Final(evidence))) = result
+    {
+        if !evidence.matches_expected(view.operation.expected()) {
+            return Err(OrchestrationError::ScopeMismatch);
+        }
+        if evidence.usable_for_call(call.ticket.issued_at, now) {
+            return apply_final(view, held, now, evidence, credit_lookup);
+        }
+        InquiryResult::Observation(Err(EvidenceError::Timestamp))
+    } else {
+        result
+    };
 
     let issue = match result {
         InquiryResult::TransportError => InquiryIssue::Transport,
@@ -496,13 +533,24 @@ fn apply_final(
     let claim = match (evidence.evidence().outcome, lookup) {
         (NormalizedOutcome::Succeeded, CreditLookup::Unclaimed)
         | (NormalizedOutcome::Failed, CreditLookup::NotApplicable) => None,
-        (NormalizedOutcome::Succeeded, CreditLookup::Claimed(claim)) => Some(claim),
+        (NormalizedOutcome::Succeeded, CreditLookup::Claimed { claim, event }) => {
+            if !valid_credit_identity(claim, event) {
+                return Err(OrchestrationError::InvalidCreditBinding);
+            }
+            Some(claim)
+        }
         _ => return Err(OrchestrationError::MissingCreditLookup),
     };
     let target = RecoveryTarget {
         expected: view.operation.expected(),
         attempt: view.attempt,
-        active_attempt: view.active_attempt,
+        active_attempt: if view.collection_held
+            && evidence.evidence().outcome == NormalizedOutcome::Succeeded
+        {
+            None
+        } else {
+            view.active_attempt
+        },
         intent: view.intent,
         order: view.order,
         now,
@@ -515,6 +563,7 @@ fn apply_final(
         Resolution::Failed => {
             command.attempt = Some(A::Failed);
             command.intent = Some(I::Failed);
+            command.failure = Some(FailureProof::VerifiedNoCredit);
             command.outbox = Some(view.operation.outbox(version, PaymentNotice::Failed));
         }
         Resolution::Captured { claim, order } => {
@@ -522,6 +571,7 @@ fn apply_final(
             command.attempt = Some(A::Succeeded);
             command.intent = Some(I::Paid);
             command.order = Some(order);
+            command.guard.capture_deadline = (!order.late_credit).then_some(view.order.expires_at);
             command.credit = Some(CreditPosting {
                 claim,
                 disposition: CreditDisposition::Captured {
@@ -549,6 +599,7 @@ fn apply_final(
             command.outbox = Some(view.operation.outbox(version, PaymentNotice::ReviewOpened));
         }
         Resolution::UnexpectedCredit { claim } => {
+            command.hold_collection = true;
             command.credit = Some(CreditPosting {
                 claim,
                 disposition: CreditDisposition::Unexpected,
@@ -556,6 +607,8 @@ fn apply_final(
             command.outbox = Some(view.operation.outbox(version, PaymentNotice::ReviewOpened));
         }
         Resolution::Review(reason) => {
+            command.hold_collection =
+                reason == super::recovery::RecoveryReview::CreditOwnedElsewhere;
             command.review = Some(ReviewReason::ContradictoryInquiry(reason));
             command.outbox = Some(view.operation.outbox(version, PaymentNotice::ReviewOpened));
         }
@@ -573,7 +626,11 @@ fn validate_lease(
     if view.operation.job(held.job.kind) != held.job {
         return Err(OrchestrationError::ScopeMismatch);
     }
-    if current.fence != held || now >= current.expires_at {
+    if current.fence != held
+        || held.job_id.is_nil()
+        || i64::try_from(held.generation.get()).map_or(true, |token| token == i64::MAX)
+        || now >= current.expires_at
+    {
         return Err(OrchestrationError::StaleLease);
     }
     Ok(())
@@ -581,12 +638,15 @@ fn validate_lease(
 
 fn complete_call(
     view: PaymentView<'_>,
-    ticket: Ticket,
+    ticket: &Ticket,
     current: JobLease,
     now: u64,
 ) -> Result<LeaseFence, OrchestrationError> {
     validate_lease(view, ticket.fence, current, now)?;
-    if ticket.version != view.version || ticket.intent_id != view.operation.intent_id {
+    if ticket.version != view.version
+        || ticket.operation != *view.operation
+        || now < ticket.issued_at
+    {
         return Err(OrchestrationError::StaleOperation);
     }
     Ok(ticket.fence)
@@ -595,6 +655,7 @@ fn complete_call(
 fn version_step(expected: u64) -> Result<VersionStep, OrchestrationError> {
     let next = expected
         .checked_add(1)
+        .filter(|next| i64::try_from(*next).is_ok())
         .ok_or(OrchestrationError::VersionExhausted)?;
     Ok(VersionStep { expected, next })
 }
@@ -610,6 +671,7 @@ fn commit(
             intent_id: view.operation.intent_id,
             version: version_step(view.version)?,
             send_deadline: None,
+            capture_deadline: None,
         },
         attempt: None,
         intent: None,
@@ -619,6 +681,8 @@ fn commit(
         review: None,
         outbox: None,
         inquiry: None,
+        hold_collection: false,
+        failure: None,
         job,
     })
 }
@@ -656,6 +720,7 @@ fn retire_unsent(
     let attempt = transition_attempt(view.attempt, AttemptEvent::ProvenNeverDispatched)
         .map_err(|_| OrchestrationError::InvalidState)?;
     command.attempt = Some(attempt.next());
+    command.failure = Some(FailureProof::ProvenUnsent);
     command.intent = Some(
         transition_intent(view.intent, IntentEvent::AttemptResolved(attempt))
             .map_err(|_| OrchestrationError::InvalidState)?,
