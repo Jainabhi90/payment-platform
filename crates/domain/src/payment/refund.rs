@@ -13,7 +13,7 @@ use crate::{
 };
 
 use super::{
-    orchestration::{InquiryProgress, VersionStep, journal_matches, version_step},
+    orchestration::{CreditBinding, InquiryProgress, VersionStep, journal_matches, version_step},
     recovery::{CreditClaim, InquiryBackoff, InquirySchedule},
 };
 
@@ -30,6 +30,7 @@ pub enum RefundError {
     StaleVersion,
     StaleLease,
     MissingClaimLookup,
+    ClaimLookupMismatch,
     InvalidJournal,
 }
 
@@ -125,11 +126,12 @@ pub struct RefundCapture {
 
 impl RefundCapture {
     pub fn from_committed(
-        claim: CreditClaim,
-        event: EconomicEventIdentity,
+        claim: &CreditClaim,
+        binding: CreditBinding<'_>,
         provider_payment_ref: String,
     ) -> Result<Self, RefundError> {
         let tenant = claim.payment.tenant;
+        let event = binding.event;
         if !tenant.is_test()
             || claim.namespace.mode != tenant.mode()
             || claim.amount.is_zero()
@@ -137,6 +139,8 @@ impl RefundCapture {
             || !canonical(&claim.namespace.account_ref)
             || !canonical(&claim.provider_credit_id)
             || !canonical(&provider_payment_ref)
+            || binding.key.namespace != &claim.namespace
+            || binding.key.provider_credit_id != claim.provider_credit_id
             || event.kind != EconomicEventKind::PaymentCaptured
             || event.tenant_id != tenant.tenant_id()
             || event.mode != tenant.mode()
@@ -146,7 +150,7 @@ impl RefundCapture {
             return Err(RefundError::InvalidCapture);
         }
         Ok(Self {
-            claim,
+            claim: claim.clone(),
             event,
             provider_payment_ref,
         })
@@ -200,19 +204,32 @@ pub struct RefundOperation {
 }
 
 impl RefundOperation {
-    /// Rehydrate from the original committed capture and immutable reserved refund fields.
+    /// Freeze the identity at reservation for a new refund.
     pub fn from_reserved(
         capture: RefundCapture,
         request: RefundRequest,
         source: String,
         key: String,
     ) -> Result<Self, RefundError> {
+        let event_id = EconomicEventId::new(request.refund_id.as_uuid());
+        Self::from_stored(capture, request, source, key, event_id)
+    }
+
+    /// Reload the original immutable event ID, including older rows with an assigned UUID.
+    /// Load the original template version too. Never generate a replacement from current config.
+    pub fn from_stored(
+        capture: RefundCapture,
+        request: RefundRequest,
+        source: String,
+        key: String,
+        event_id: EconomicEventId,
+    ) -> Result<Self, RefundError> {
         let tenant = capture.claim.payment.tenant;
         if tenant != request.tenant || capture.event.event_id != request.capture_event_id {
             return Err(RefundError::Scope);
         }
-        let event_id = EconomicEventId::new(request.refund_id.as_uuid());
         if request.refund_id.as_uuid().is_nil()
+            || event_id.as_uuid().is_nil()
             || request.operation_id.as_uuid().is_nil()
             || event_id.as_uuid() == request.operation_id.as_uuid()
             || event_id == capture.event.event_id
@@ -230,7 +247,7 @@ impl RefundOperation {
             tenant,
             refund_id: request.refund_id,
             operation_id: request.operation_id,
-            idempotency_key: format!("refund:{}", request.operation_id),
+            idempotency_key: format!("refund-op:{}", request.operation_id),
             amount: request.amount,
             provider_payment_ref: capture.provider_payment_ref.clone(),
         };
@@ -435,13 +452,21 @@ pub struct RefundFence {
 pub struct RefundLease {
     pub fence: RefundFence,
     pub expires_at: u64,
-    /// Durable first-send marker. A replacement lease retains it.
-    pub send_started: bool,
+    /// Durable first-send marker. Keep it when a lease is replaced.
+    pub send_marker: RefundSendMarker,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefundSendMarker {
+    Unsent,
+    /// Existing bool-only rows are recoverable by inquiry, never authorized to send again.
+    LegacyStarted,
+    Recorded(Uuid),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefundJobUpdate {
-    RecordSend,
+    RecordSend(Uuid),
     Finish,
     EnqueueInquiry(RefundJob),
     DeferUntil(u64),
@@ -461,6 +486,7 @@ pub enum RefundReview {
     CreditAlreadyClaimed,
     UnexpectedSuccess,
     ContradictoryFailure,
+    FinalityHeld,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -471,6 +497,8 @@ pub struct RefundView<'a> {
     pub version: u64,
     /// Amount held by this particular refund. A different refund's reservation cannot fund it.
     pub reservation: Money,
+    /// Persist a finality conflict on the refund itself as well as the capture-wide send hold.
+    pub finality_held: bool,
     pub inquiry: InquiryProgress,
 }
 
@@ -520,6 +548,10 @@ pub struct RefundCommit {
     before_balance: RefundBalance,
     before_reservation: Money,
     before_status: S,
+    before_capture_hold: bool,
+    before_finality_hold: bool,
+    before_inquiry: InquiryProgress,
+    required_send_marker: Option<Uuid>,
     balance: RefundBalance,
     after_reservation: Money,
     status: S,
@@ -591,13 +623,25 @@ impl RefundCommit {
             || current.capture.balance != self.before_balance
             || current.reservation != self.before_reservation
             || current.status != self.before_status
+            || current.capture.held != self.before_capture_hold
+            || current.finality_held != self.before_finality_hold
+            || current.inquiry != self.before_inquiry
         {
             return Err(RefundError::StaleVersion);
         }
-        if (self.job == RefundJobUpdate::RecordSend && (lease.send_started || current.capture.held))
+        if self
+            .required_send_marker
+            .is_some_and(|marker| lease.send_marker != RefundSendMarker::Recorded(marker))
+        {
+            return Err(RefundError::StaleLease);
+        }
+        if (matches!(self.job, RefundJobUpdate::RecordSend(_))
+            && (lease.send_marker != RefundSendMarker::Unsent
+                || current.capture.held
+                || current.finality_held))
             || (self.status == S::Rejected
                 && self.before_status != S::Rejected
-                && lease.send_started)
+                && lease.send_marker != RefundSendMarker::Unsent)
         {
             return Err(RefundError::InvalidTransition);
         }
@@ -633,6 +677,10 @@ impl RefundCommit {
             before_balance: view.capture.balance,
             before_reservation: view.reservation,
             before_status: view.status,
+            before_capture_hold: view.capture.held,
+            before_finality_hold: view.finality_held,
+            before_inquiry: view.inquiry,
+            required_send_marker: None,
             balance: view.capture.balance,
             after_reservation: view.reservation,
             status: view.status,
@@ -708,10 +756,10 @@ impl Ticket {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct RefundSend(Ticket);
+pub struct RefundSend(Ticket, Uuid);
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct RefundSendReceipt(Ticket);
+pub struct RefundSendReceipt(Ticket, Uuid);
 
 impl RefundSend {
     /// Consume immediately before I/O, after the transaction has committed RecordSend.
@@ -722,10 +770,16 @@ impl RefundSend {
         now: u64,
     ) -> Result<(InitiateRefundCmd, RefundSendReceipt), RefundError> {
         self.0.confirm(view, lease, now)?;
-        if !lease.send_started || view.status != S::Submitting || view.capture.held {
+        if lease.send_marker != RefundSendMarker::Recorded(self.1) {
+            return Err(RefundError::StaleLease);
+        }
+        if view.status != S::Submitting || view.capture.held || view.finality_held {
             return Err(RefundError::InvalidTransition);
         }
-        Ok((self.0.operation.submit.clone(), RefundSendReceipt(self.0)))
+        Ok((
+            self.0.operation.submit.clone(),
+            RefundSendReceipt(self.0, self.1),
+        ))
     }
 }
 
@@ -738,11 +792,13 @@ pub enum RefundSubmission {
     Commit(Box<RefundCommit>),
 }
 
+/// Supply a fresh non-nil marker for each send plan. Store only the winning plan's marker.
 pub fn begin_refund_submission(
     view: RefundView<'_>,
     fence: RefundFence,
     lease: RefundLease,
     now: u64,
+    marker: Uuid,
 ) -> Result<RefundSubmission, RefundError> {
     check_lease(view, fence, lease, now)?;
     if fence.job.kind != RefundJobKind::Submit {
@@ -769,20 +825,28 @@ pub fn begin_refund_submission(
                 RefundJobUpdate::Finish,
             )?)));
         }
-        S::Requested if lease.send_started => return Err(RefundError::InvalidTransition),
+        S::Requested if lease.send_marker != RefundSendMarker::Unsent => {
+            return Err(RefundError::InvalidTransition);
+        }
         S::Requested => {}
     }
-    if view.capture.held {
+    if view.capture.held || view.finality_held {
         return Err(RefundError::CollectionHeld);
     }
-    let command = RefundCommit::command(view, fence, RefundJobUpdate::RecordSend)?
+    if marker.is_nil() {
+        return Err(RefundError::InvalidRequest);
+    }
+    let command = RefundCommit::command(view, fence, RefundJobUpdate::RecordSend(marker))?
         .transition(Event::Submit)?;
-    let permit = RefundSend(Ticket {
-        operation: view.operation.clone(),
-        fence,
-        refund_version: command.refund_version.next,
-        issued_at: now,
-    });
+    let permit = RefundSend(
+        Ticket {
+            operation: view.operation.clone(),
+            fence,
+            refund_version: command.refund_version.next,
+            issued_at: now,
+        },
+        marker,
+    );
     Ok(RefundSubmission::Send {
         before_send: Box::new(command),
         permit: Box::new(permit),
@@ -797,7 +861,10 @@ pub fn reject_unsent_refund(
     now: u64,
 ) -> Result<RefundCommit, RefundError> {
     check_lease(view, fence, lease, now)?;
-    if fence.job.kind != RefundJobKind::Submit || lease.send_started {
+    if fence.job.kind != RefundJobKind::Submit
+        || lease.send_marker != RefundSendMarker::Unsent
+        || view.finality_held
+    {
         return Err(RefundError::InvalidTransition);
     }
     RefundCommit::command(view, fence, RefundJobUpdate::Finish)?.transition(Event::RejectUnsent)
@@ -812,19 +879,24 @@ pub fn finish_refund_submission(
 ) -> Result<RefundCommit, RefundError> {
     let ticket = receipt.0;
     ticket.confirm(view, lease, now)?;
-    if !lease.send_started || view.status != S::Submitting {
+    if lease.send_marker != RefundSendMarker::Recorded(receipt.1) {
+        return Err(RefundError::StaleLease);
+    }
+    if view.status != S::Submitting {
         return Err(RefundError::InvalidTransition);
     }
-    if response.is_some_and(|hint| {
+    let mut command = if response.is_some_and(|hint| {
         hint.mode == view.operation.submit.tenant.mode()
             && !hint.is_final
             && hint.outcome == NormalizedOutcome::Pending
     }) {
-        return RefundCommit::command(view, ticket.fence, inquiry_job(view))?
-            .transition(Event::Pending);
-    }
-    // Success and failure returned by initiation are also hints until signed inquiry.
-    refund_unknown(view, ticket.fence)
+        RefundCommit::command(view, ticket.fence, inquiry_job(view))?.transition(Event::Pending)?
+    } else {
+        // Success and failure returned by initiation are also hints until signed inquiry.
+        refund_unknown(view, ticket.fence)?
+    };
+    command.required_send_marker = Some(receipt.1);
+    Ok(command)
 }
 
 fn inquiry_job(view: RefundView<'_>) -> RefundJobUpdate {
@@ -979,7 +1051,9 @@ fn apply_final(
         if view.status == S::Failed {
             return Ok(command);
         }
-        if unresolved(view.status) {
+        if unresolved(view.status) && view.finality_held {
+            command.review = Some(RefundReview::FinalityHeld);
+        } else if unresolved(view.status) {
             command = command.transition(Event::VerifiedNoRefund)?;
         } else {
             command.review = Some(RefundReview::ContradictoryFailure);
@@ -997,12 +1071,21 @@ fn apply_final(
         match lookup {
             RefundClaimLookup::NotApplicable => return Err(RefundError::MissingClaimLookup),
             RefundClaimLookup::Claimed(existing)
+                if existing.namespace != claim.namespace
+                    || existing.provider_refund_id != claim.provider_refund_id =>
+            {
+                return Err(RefundError::ClaimLookupMismatch);
+            }
+            RefundClaimLookup::Claimed(existing)
                 if *existing == claim && view.status == S::Succeeded =>
             {
                 return Ok(command);
             }
             RefundClaimLookup::Claimed(_) => {
                 command.review = Some(RefundReview::CreditAlreadyClaimed)
+            }
+            RefundClaimLookup::Unclaimed if unresolved(view.status) && view.finality_held => {
+                command.review = Some(RefundReview::FinalityHeld);
             }
             RefundClaimLookup::Unclaimed if unresolved(view.status) => {
                 command = command.transition(Event::VerifiedSuccess)?;
