@@ -5,7 +5,9 @@ mod parquet;
 mod query;
 mod schema;
 
-pub use parquet::{EncodedPart, PartManifest, encode_part};
+pub use parquet::{
+    EncodedPart, MAX_PART_BYTES, MAX_PART_ROWS, PartManifest, encode_part, visit_part,
+};
 pub use query::{
     Completeness, DatasetManifest, Limits, QueryMetadata, QueryResult, SnapshotManifest, query,
 };

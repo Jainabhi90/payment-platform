@@ -10,7 +10,7 @@ use domain::{MAX_MONEY_MINOR, TenantContext, Uuid};
 use crate::AnalyticsError as E;
 
 pub const SCHEMA_VERSION: u32 = 1;
-const MONEY: DataType = DataType::Decimal128(28, 0);
+pub(crate) const MONEY: DataType = DataType::Decimal128(28, 0);
 const ID: DataType = DataType::Utf8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -27,6 +27,17 @@ pub enum Dataset {
 }
 
 impl Dataset {
+    pub(crate) const fn watermark_column(self) -> &'static str {
+        match self {
+            Self::PaymentIntents | Self::PaymentAttempts | Self::Refunds => "updated_at",
+            Self::MoneyEvents => "claimed_at",
+            Self::Settlements | Self::Merchants => "created_at",
+            Self::ReconCases => "opened_at",
+            Self::ProviderPolicies => "effective_at",
+            Self::ExportBatches => "watermark_at",
+        }
+    }
+
     pub(crate) const fn identity(self) -> Option<&'static str> {
         match self {
             Self::PaymentIntents => Some("intent_id"),
@@ -242,7 +253,7 @@ pub fn validate_batch(
                     .as_any()
                     .downcast_ref::<Int64Array>()
                     .ok_or(E::Schema)?;
-                if versions.values().iter().any(|version| *version < 0) {
+                if versions.values().iter().any(|version| *version <= 0) {
                     return Err(E::Data);
                 }
             }

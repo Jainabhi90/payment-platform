@@ -3,18 +3,24 @@ use std::{
     future::poll_fn,
     io::{self, Write},
     ops::ControlFlow,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
 use arrow::{
-    array::StringArray, datatypes::DataType, ipc::writer::StreamWriter, record_batch::RecordBatch,
+    array::{StringArray, TimestampMicrosecondArray},
+    datatypes::DataType,
+    ipc::writer::StreamWriter,
+    record_batch::RecordBatch,
 };
 use bytes::Bytes;
 use datafusion::{
     catalog::TableProvider,
     common::{
-        DataFusionError,
+        DataFusionError, ExprSchema,
         tree_node::{TreeNode, TreeNodeRecursion},
     },
     datasource::{MemTable, source_as_provider},
@@ -30,8 +36,8 @@ use datafusion::{
         parser::Statement as Parsed,
         sqlparser::{
             ast::{
-                BinaryOperator, Expr, ObjectName, ObjectNamePart, Query, SetExpr, Statement,
-                TableFactor, Visit, Visitor,
+                BinaryOperator, Expr, GroupByExpr, ObjectName, ObjectNamePart, Query, SetExpr,
+                Statement, TableFactor, Visit, Visitor,
             },
             dialect::GenericDialect,
             tokenizer::{Token, Tokenizer},
@@ -44,7 +50,7 @@ use tokio::time::{Instant, timeout_at};
 use crate::{
     AnalyticsError as E,
     parquet::{BATCH_ROWS, PartManifest, decode_part},
-    schema::{Dataset, SCHEMA_VERSION, schema},
+    schema::{Dataset, MONEY, SCHEMA_VERSION, empty_totals, schema},
 };
 
 const MAX_SQL_BYTES: usize = 8192;
@@ -117,6 +123,29 @@ pub struct QueryResult {
     pub arrow_ipc: Bytes,
 }
 
+#[derive(Clone)]
+struct QueryBudget {
+    deadline: Instant,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl QueryBudget {
+    fn check(&self) -> Result<(), E> {
+        if self.cancelled.load(Ordering::Relaxed) || Instant::now() >= self.deadline {
+            return Err(E::Timeout);
+        }
+        Ok(())
+    }
+}
+
+struct CancelOnDrop(QueryBudget);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
 /// SQL has access only to validated MemTables built from the authorized manifest bytes.
 /// The adapter resolves storage before calling this function. SQL never supplies a location.
 pub async fn query(
@@ -133,9 +162,13 @@ pub async fn query(
     let deadline = Instant::now()
         .checked_add(limits.timeout)
         .ok_or(E::Timeout)?;
+    let guard = CancelOnDrop(QueryBudget {
+        deadline,
+        cancelled: Arc::new(AtomicBool::new(false)),
+    });
     timeout_at(
         deadline,
-        run(scope, query_id, sql, manifest, parts, limits, deadline),
+        run(scope, query_id, sql, manifest, parts, limits, &guard.0),
     )
     .await
     .map_err(|_| E::Timeout)?
@@ -148,7 +181,7 @@ async fn run(
     manifest: &SnapshotManifest,
     parts: &BTreeMap<[u8; 32], Bytes>,
     limits: Limits,
-    deadline: Instant,
+    budget: &QueryBudget,
 ) -> Result<QueryResult, E> {
     if scope != manifest.scope {
         return Err(E::Scope);
@@ -162,10 +195,21 @@ async fn run(
     }
     let (names, input_size) = check_manifest(manifest, parts, limits)?;
     let parsed = parse(sql, &names)?;
+    budget.check()?;
     let manifest_parts = manifest.datasets.clone();
+    let as_of = manifest.as_of;
     let parts = parts.clone();
+    let load_budget = budget.clone();
     let (tables, resident) = tokio::task::spawn_blocking(move || {
-        load(scope, &manifest_parts, &parts, input_size, limits, deadline)
+        load(
+            scope,
+            as_of,
+            &manifest_parts,
+            &parts,
+            input_size,
+            limits,
+            &load_budget,
+        )
     })
     .await
     .map_err(|_| E::QueryFailed)??;
@@ -186,45 +230,47 @@ async fn run(
         .with_information_schema(false)
         .with_target_partitions(1)
         .with_batch_size(BATCH_ROWS)
+        .set_bool("datafusion.execution.enforce_batch_size_in_joins", true)
         .set_bool("datafusion.sql_parser.parse_float_as_decimal", true);
     let context = SessionContext::new_with_config_rt(config, runtime);
 
-    let mut authorized: BTreeMap<&str, Arc<dyn TableProvider>> = BTreeMap::new();
+    let mut authorized = AuthorizedTables::new();
     for (dataset, batches) in tables {
+        let rows = batches.iter().map(RecordBatch::num_rows).sum();
         let table =
             Arc::new(MemTable::try_new(schema(dataset), vec![batches]).map_err(execution_error)?);
         context
             .register_table(dataset.name(), table.clone())
             .map_err(execution_error)?;
-        authorized.insert(dataset.name(), table);
+        authorized.insert(dataset.name(), (table, rows));
     }
 
     // Planning/optimization include synchronous work. Keep them off the caller's async
     // executor so the enclosing deadline can expire even while the planner is working.
     let runtime = tokio::runtime::Handle::current();
+    let plan_budget = budget.clone();
     let stream = tokio::task::spawn_blocking(move || {
         runtime.block_on(async {
-            if Instant::now() >= deadline {
-                return Err(E::Timeout);
-            }
+            plan_budget.check()?;
             let state = context.state();
             let plan = state
                 .statement_to_plan(parsed)
                 .await
                 .map_err(|_| E::QueryRejected)?;
+            plan_budget.check()?;
             validate_plan(&plan, &authorized, true)?;
             let plan = state.optimize(&plan).map_err(execution_error)?;
+            plan_budget.check()?;
             validate_plan(&plan, &authorized, false)?;
-            if Instant::now() >= deadline {
-                return Err(E::Timeout);
-            }
-            context
+            let stream = context
                 .execute_logical_plan(plan)
                 .await
                 .map_err(execution_error)?
                 .execute_stream()
                 .await
-                .map_err(execution_error)
+                .map_err(execution_error)?;
+            plan_budget.check()?;
+            Ok::<_, E>(stream)
         })
     })
     .await
@@ -235,7 +281,7 @@ async fn run(
         charge: MemoryConsumer::new("analytics result IPC").register(&pool),
         error: None,
     };
-    let result = write_results(stream, &mut output, limits.result_rows, deadline).await;
+    let result = write_results(stream, &mut output, limits.result_rows, budget).await;
     if let Some(err) = output.error {
         return Err(err);
     }
@@ -269,11 +315,16 @@ fn check_manifest(
         if table.schema_version != SCHEMA_VERSION || !names.insert(table.dataset.name()) {
             return Err(E::Manifest);
         }
+        let expected_totals = empty_totals(table.dataset);
         for part in &table.parts {
-            if !seen.insert(part.sha256) || seen.len() > MAX_PARTS {
+            if part.totals.keys().ne(expected_totals.keys())
+                || !seen.insert(part.sha256)
+                || seen.len() > MAX_PARTS
+            {
                 return Err(E::Manifest);
             }
             let buffer = bytes.get(&part.sha256).ok_or(E::Manifest)?;
+            part.check_size(buffer.len())?;
             size = size.checked_add(buffer.len()).ok_or(E::InputLimit)?;
             rows = rows.checked_add(part.row_count).ok_or(E::InputLimit)?;
             if size > limits.input_bytes || rows > limits.input_rows {
@@ -294,56 +345,75 @@ type Loaded = Vec<(Dataset, Vec<RecordBatch>)>;
 
 fn load(
     scope: TenantContext,
+    as_of: i64,
     tables: &[DatasetManifest],
     parts: &BTreeMap<[u8; 32], Bytes>,
     input_size: usize,
     limits: Limits,
-    deadline: Instant,
+    budget: &QueryBudget,
 ) -> Result<(Loaded, usize), E> {
     let mut resident = 0usize;
     let mut loaded = Vec::with_capacity(tables.len());
     for table in tables {
+        budget.check()?;
         let mut batches = Vec::new();
         let mut identities = HashSet::new();
         for part in &table.parts {
-            if Instant::now() >= deadline {
-                return Err(E::Timeout);
-            }
             let bytes = parts.get(&part.sha256).ok_or(E::Manifest)?;
-            decode_part(scope, table.dataset, part, bytes.clone(), |batch| {
-                if Instant::now() >= deadline {
-                    return Err(E::Timeout);
-                }
-                resident = resident
-                    .checked_add(batch.get_array_memory_size())
-                    .ok_or(E::MemoryLimit)?;
-                if let Some(key) = table.dataset.identity() {
-                    let projected = identities
-                        .len()
-                        .checked_add(batch.num_rows())
-                        .and_then(|n| n.checked_mul(64))
-                        .ok_or(E::MemoryLimit)?;
-                    if resident.checked_add(projected).ok_or(E::MemoryLimit)?
-                        > limits.memory_bytes - input_size
+            decode_part(
+                scope,
+                table.dataset,
+                part,
+                bytes.clone(),
+                || budget.check(),
+                |batch| {
+                    let timestamps = batch
+                        .column_by_name(table.dataset.watermark_column())
+                        .and_then(|column| {
+                            column.as_any().downcast_ref::<TimestampMicrosecondArray>()
+                        })
+                        .ok_or(E::Schema)?;
+                    if timestamps
+                        .values()
+                        .iter()
+                        .any(|timestamp| *timestamp > as_of)
                     {
+                        return Err(E::Manifest);
+                    }
+                    resident = resident
+                        .checked_add(batch.get_array_memory_size())
+                        .ok_or(E::MemoryLimit)?;
+                    if let Some(key) = table.dataset.identity() {
+                        let projected = identities
+                            .len()
+                            .checked_add(batch.num_rows())
+                            .and_then(|n| n.checked_mul(64))
+                            .ok_or(E::MemoryLimit)?;
+                        if resident.checked_add(projected).ok_or(E::MemoryLimit)?
+                            > limits.memory_bytes - input_size
+                        {
+                            return Err(E::MemoryLimit);
+                        }
+                        identities
+                            .try_reserve(batch.num_rows())
+                            .map_err(|_| E::MemoryLimit)?;
+                        let ids = batch
+                            .column_by_name(key)
+                            .and_then(|column| column.as_any().downcast_ref::<StringArray>())
+                            .ok_or(E::Schema)?;
+                        for value in ids.iter().flatten() {
+                            if !identities.insert(value.parse::<Uuid>().map_err(|_| E::Data)?) {
+                                // A published snapshot cannot count two revisions of one entity as two facts.
+                                return Err(E::Manifest);
+                            }
+                        }
+                    } else if resident > limits.memory_bytes - input_size {
                         return Err(E::MemoryLimit);
                     }
-                    let ids = batch
-                        .column_by_name(key)
-                        .and_then(|column| column.as_any().downcast_ref::<StringArray>())
-                        .ok_or(E::Schema)?;
-                    for value in ids.iter().flatten() {
-                        if !identities.insert(value.parse::<Uuid>().map_err(|_| E::Data)?) {
-                            // A published snapshot cannot count two revisions of one entity as two facts.
-                            return Err(E::Manifest);
-                        }
-                    }
-                } else if resident > limits.memory_bytes - input_size {
-                    return Err(E::MemoryLimit);
-                }
-                batches.push(batch);
-                Ok(())
-            })?;
+                    batches.push(batch);
+                    Ok(())
+                },
+            )?;
         }
         loaded.push((table.dataset, batches));
     }
@@ -384,7 +454,12 @@ fn parse(sql: &str, names: &BTreeSet<&'static str>) -> Result<Parsed, E> {
         return Err(E::QueryRejected);
     };
     if !matches!(statement.as_ref(), Statement::Query(_))
-        || statement.visit(&mut SqlGuard { names }).is_break()
+        || statement
+            .visit(&mut SqlGuard {
+                names,
+                visited_query: false,
+            })
+            .is_break()
     {
         return Err(E::QueryRejected);
     }
@@ -393,6 +468,7 @@ fn parse(sql: &str, names: &BTreeSet<&'static str>) -> Result<Parsed, E> {
 
 struct SqlGuard<'a> {
     names: &'a BTreeSet<&'static str>,
+    visited_query: bool,
 }
 
 fn bare_name(name: &ObjectName) -> Option<String> {
@@ -410,12 +486,21 @@ impl Visitor for SqlGuard<'_> {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
-        if query.with.is_some()
+        let SetExpr::Select(select) = query.body.as_ref() else {
+            return ControlFlow::Break(());
+        };
+        let modifiers = match &select.group_by {
+            GroupByExpr::All(modifiers) | GroupByExpr::Expressions(_, modifiers) => modifiers,
+        };
+        if self.visited_query
+            || query.with.is_some()
             || !query.locks.is_empty()
-            || !matches!(query.body.as_ref(), SetExpr::Select(select) if select.into.is_none())
+            || select.into.is_some()
+            || !modifiers.is_empty()
         {
             return ControlFlow::Break(());
         }
+        self.visited_query = true;
         ControlFlow::Continue(())
     }
 
@@ -462,7 +547,10 @@ impl Visitor for SqlGuard<'_> {
             | Expr::Cast { .. }
             | Expr::Subquery(_)
             | Expr::Exists { .. }
-            | Expr::InSubquery { .. } => return ControlFlow::Break(()),
+            | Expr::InSubquery { .. }
+            | Expr::GroupingSets(_)
+            | Expr::Cube(_)
+            | Expr::Rollup(_) => return ControlFlow::Break(()),
             Expr::BinaryOp { op, .. }
                 if !matches!(
                     op,
@@ -486,12 +574,16 @@ impl Visitor for SqlGuard<'_> {
     }
 }
 
+type AuthorizedTables<'a> = BTreeMap<&'a str, (Arc<dyn TableProvider>, usize)>;
+
 fn validate_plan(
     plan: &LogicalPlan,
-    tables: &BTreeMap<&str, Arc<dyn TableProvider>>,
+    tables: &AuthorizedTables<'_>,
     require_scan: bool,
 ) -> Result<(), E> {
     let mut scans = 0usize;
+    let mut aggregate = false;
+    let mut cardinality = Some(1_i64);
     plan.apply(|node| {
         if !matches!(
             node,
@@ -525,6 +617,19 @@ fn validate_plan(
         }
         for expression in node.expressions() {
             expression.apply(|expression| {
+                if let PlanExpr::AggregateFunction(function) = expression {
+                    aggregate = true;
+                    if function.func.name() == "sum"
+                        && !matches!((node, function.params.args.as_slice()),
+                            (LogicalPlan::Aggregate(plan), [PlanExpr::Column(column)])
+                            if plan.input.schema().field_from_column(column).is_ok_and(|field|
+                                field.data_type() == &MONEY))
+                    {
+                        return Err(DataFusionError::Plan(
+                            "analytics SUM requires a monetary column".into(),
+                        ));
+                    }
+                }
                 let datatype = match expression {
                     PlanExpr::Literal(value, _) => Some(value.data_type()),
                     PlanExpr::Cast(cast) => Some(cast.field.data_type().clone()),
@@ -542,17 +647,25 @@ fn validate_plan(
         }
         if let LogicalPlan::TableScan(scan) = node {
             let source = source_as_provider(&scan.source)?;
-            if !tables.values().any(|allowed| Arc::ptr_eq(allowed, &source)) {
+            let Some((_, rows)) = tables
+                .get(scan.table_name.table())
+                .filter(|(allowed, _)| Arc::ptr_eq(allowed, &source))
+            else {
                 return Err(DataFusionError::Plan(
                     "unrecognized analytics source".into(),
                 ));
-            }
+            };
+            // Each factor includes an unmatched-row allowance for outer joins.
+            cardinality = cardinality
+                .and_then(|bound| bound.checked_mul(i64::try_from(*rows).ok()?.checked_add(1)?));
             scans += 1;
         }
         Ok(TreeNodeRecursion::Continue)
     })
     .map_err(|_| E::QueryRejected)?;
-    if require_scan && scans == 0 {
+    // COUNT has an i64 result. Under that row cap the sum of bounded minor units
+    // also fits its Decimal128(38, 0) result, including any signed intermediate sum.
+    if (require_scan && scans == 0) || (aggregate && cardinality.is_none()) {
         return Err(E::QueryRejected);
     }
     Ok(())
@@ -590,25 +703,23 @@ async fn write_results(
     mut stream: SendableRecordBatchStream,
     output: &mut Output,
     max_rows: usize,
-    deadline: Instant,
+    budget: &QueryBudget,
 ) -> Result<usize, E> {
+    budget.check()?;
     let mut writer = StreamWriter::try_new(output, &stream.schema()).map_err(|_| E::QueryFailed)?;
     let mut rows = 0usize;
     while let Some(batch) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
-        if Instant::now() >= deadline {
-            return Err(E::Timeout);
-        }
+        budget.check()?;
         let batch = batch.map_err(execution_error)?;
         rows = rows.checked_add(batch.num_rows()).ok_or(E::RowLimit)?;
         if rows > max_rows {
             return Err(E::RowLimit);
         }
         writer.write(&batch).map_err(|_| E::QueryFailed)?;
+        tokio::task::yield_now().await;
     }
     writer.finish().map_err(|_| E::QueryFailed)?;
-    if Instant::now() >= deadline {
-        return Err(E::Timeout);
-    }
+    budget.check()?;
     Ok(rows)
 }
 
@@ -623,6 +734,27 @@ fn execution_error(error: DataFusionError) -> E {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dropping_request_stops_blocking_work_at_its_next_checkpoint() {
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        let guard = CancelOnDrop(QueryBudget {
+            deadline: Instant::now() + Duration::from_secs(60),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
+        let budget = guard.0.clone();
+        let worker = tokio::task::spawn_blocking(move || {
+            budget.check()?;
+            entered.send(()).unwrap();
+            paused.recv().unwrap();
+            budget.check()
+        });
+        ready.await.unwrap();
+        drop(guard);
+        resume.send(()).unwrap();
+        assert_eq!(worker.await.unwrap(), Err(E::Timeout));
+    }
 
     #[test]
     fn retained_ipc_bytes_share_the_execution_memory_pool() {

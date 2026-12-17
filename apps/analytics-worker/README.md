@@ -1,22 +1,46 @@
 # V2 analytics query engine
 
-This crate implements the query-side contract for the isolated analytics worker. It operates on committed snapshot bytes in memory. Storage lookup, extraction, durable publication, manifest authorization and request authentication are provided by the caller.
+The worker runs read-only SQL over committed, tenant-scoped snapshot bytes. The export adapter handles extraction, manifest authorization, storage lookup and durable publication.
 
-## Manifest handoff
+## Export adapter handoff
 
-- Resolve tenant and mode from authenticated request context. Load the published manifest for that scope and pass them separately to `query`. Never treat a manifest from request JSON as authoritative.
-- Provide one non-nil snapshot UUID, UTC export watermark in epoch microseconds, completeness, and a positive definition version. Supply the request's query UUID separately.
-- Export using the typed dataset schemas from this crate. Schema version 1 uses canonical UUID strings, scoped tenant and mode columns, UTC microsecond timestamps, and Decimal128 with scale zero for exact INR minor units. A money event can be signed. Other balances are nonnegative. Recon carries separate expected and observed totals.
-- Use `encode_part` for uncompressed, immutable Parquet of up to 1,024 rows per row group. Publish its SHA-256, row count and exact per-column INR sums in the authorized manifest. Fetch only those byte objects, keyed by digest. An empty table may have an empty part list. Reject duplicated parts and do not publish partial file sets as complete.
-- Register only the datasets selected and authorized for the request. The query engine rechecks file hashes, data scope, schemas and totals before reading any table. It accepts plain SELECT queries with filters, grouping, exact basic arithmetic, COUNT/SUM/MIN/MAX, equijoins, sorting and limits. It rejects external relations, statements that write or change session state, floating-point casts, table functions and unapproved queries.
-- Output is bounded Arrow IPC plus query/snapshot metadata. Query limits account for input Arrow buffers, DataFusion's execution pool, stream size and output rows. Spill stays disabled. Keep process-level CPU and memory isolation in the worker deployment for allocations outside DataFusion's accounting.
+1. Resolve tenant and mode from authenticated request context. In a consistent export view, pin the authorized dataset set, one effective revision per fact ID and a common UTC watermark. Supply the snapshot UUID, watermark in Unix microseconds, completeness, and a positive definition version in the manifest. Provide the query UUID separately.
+2. The schema version 1 shapes cover the four exported fact datasets in commit `31026a2`. They use canonical UUID text, UTC microsecond timestamps, positive revision numbers where applicable, and exact Decimal128(28,0) INR minor units. Money events can be signed. Attempt batches carry no monetary total. Intent, money-event and refund receipts map the INR currency sum to `amount_minor`.
+3. Use `encode_part` to produce uncompressed, immutable Parquet. A part is limited to 65,536 rows, 32 MiB, and 1,024 rows per row group. Use a part list for larger tables and an empty part list for an authorized empty table. Publish the part's file SHA-256, byte length, row count and exact totals. Keep the canonical-row digest separate for export validation.
+4. For published export receipts, use `PartManifest::from_export_receipt` to map the file checksum, size, rows and INR totals. Apply storage and size authorization before fetching bytes. `visit_part` validates a receipt against its bytes in batches. Commit results from the visitor only after it returns success. The query engine independently rechecks the manifest and every byte object supplied.
+5. Use the published `as_of` boundary from the assembled snapshot. The export DTO's `exported_at` is publication time. An incremental batch marked complete does not establish dataset or snapshot completeness. The query engine rejects missing or extra byte objects, repeated parts, duplicate fact IDs, and rows newer than `as_of`. Only the adapter can establish the common watermark, latest-revision selection, and completeness across the source datasets.
 
-## Dependency pins
+## Execution limits
 
-DataFusion 55.3.0 uses Arrow and Parquet 59.3.3 under Rust 1.100.1. The DataFusion SQL feature and the Parquet Arrow bridge are enabled directly. DataFusion's default feature bundle and disk-backed Parquet scanning are disabled. The workspace lockfile also pins transitive dependencies. SHA-256 and immutable byte buffers reuse packages already present in the workspace lockfile.
+Each request gets its own DataFusion session with only the authorized in-memory tables. SQL and logical-plan checks restrict queries to read-only `SELECT` with exact arithmetic and approved aggregates. `SUM` accepts validated monetary columns. Aggregate queries reject join cardinality bounds that could overflow `COUNT` or exceed exact monetary accumulation. Parquet checks cover file and footer lengths, data ranges, encoding, schema, row counts, tenant and mode, and signed totals. Parquet scans and equijoin output use bounded batches. The query returns Arrow IPC with query ID, snapshot ID, as-of, completeness, and definition version.
 
-## Export adapter mapping
+Input bytes and rows, retained Arrow data, the DataFusion memory pool, and IPC rows and bytes have budgets. Disk spilling is disabled. Timeouts and dropped requests stop blocking loading and planning at their next checkpoint. The worker deployment also needs CPU and memory isolation for library allocations outside DataFusion's pool and work already running inside a decoder or planner call.
 
-The four current fact schemas match the fields of `ExportedFactRow` in export commit `31026a2`, with scoped columns first, canonical UUID text and UTC timestamp conversion. Keep the extractor's canonical-row checksum separate from the SHA-256 of the Parquet object. Pass the object digest, byte length and row count to the validated-file receipt. The `amount_minor` total maps to the INR currency sum for intent, money-event and refund batches. Attempt batches have no monetary total.
+## Dependencies and advisories
 
-Use the published `as_of` watermark, not the DTO's `exported_at` publication time. A query snapshot must pin the authorized dataset set and present one effective revision per fact ID. The query loader rejects duplicate fact IDs across parts. The current exporter publishes individual incremental batch manifests, so the adapter must assemble a consistent snapshot before issuing a multi-dataset query.
+DataFusion 55.3.0 uses Arrow and Parquet 59.3.3 under Rust 1.100.1. DataFusion enables the SQL feature and Parquet enables the Arrow bridge. The lockfile pins the transitives. Direct `bytes` 1.12.2 supplies immutable shared buffers and Parquet's `ChunkReader` implementation without copying each part. Direct `sha2` 0.11.3 computes the file digest validated against the trusted receipt. Both reuse versions already locked in the workspace.
+
+The locked dependency audit found zero known vulnerabilities and these informational maintenance advisories.
+
+| Package | Advisory | Why it is present |
+| --- | --- | --- |
+| `chrono` 0.4.46 | [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543.html) | Arrow and DataFusion timestamp handling |
+| `chrono-tz` 0.10.4 | [RUSTSEC-2026-0555](https://rustsec.org/advisories/RUSTSEC-2026-0555.html) | Arrow timezone support required by DataFusion |
+| `humantime` 2.4.0 | [RUSTSEC-2026-0542](https://rustsec.org/advisories/RUSTSEC-2026-0542.html) | DataFusion's required `object_store` dependency |
+
+These versions are retained for the pinned engine. Recheck the advisories when upgrading DataFusion and Arrow.
+
+## Synthetic baseline
+
+```sh
+cargo run --locked --release -p analytics-worker --example synthetic_baseline -- 100000 1000000
+```
+
+The harness generates four providers in a single test tenant, with parts of 10,000 rows. It measures one fixture generation and verified Parquet encoding run and three independent queries per size. Query time includes in-memory receipt and Parquet validation, SQL planning, grouped COUNT/SUM, and Arrow IPC creation. Every run asserts the exact signed sums, row counts and metadata. The harness sets explicit synthetic input limits above the production defaults. The timing excludes PostgreSQL and storage network I/O.
+
+Measured on ARM64 macOS with Rust 1.100.1 in the release profile.
+
+| Rows | Parquet bytes | Generate and encode | Query samples | Median query | Rows per second |
+| ---: | ---: | ---: | --- | ---: | ---: |
+| 100,000 | 25,856,090 | 114 ms | 44, 46, 61 ms | 46 ms | 2.14M |
+| 1,000,000 | 258,560,900 | 948 ms | 443, 476, 502 ms | 476 ms | 2.10M |
