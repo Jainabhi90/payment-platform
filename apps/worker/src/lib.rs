@@ -159,7 +159,7 @@ where
                         // 1. Persist durable send marker + version bump before any provider I/O.
                         self.execute_commit(ctx, &before_send).await?;
 
-                        // 2. Refresh locked state & validate fence/version/deadline right before call.
+                        // 2. Refresh locked state & consume single-use send permit right before call.
                         let fresh = self
                             .repo
                             .refresh_orchestration_context(
@@ -169,11 +169,11 @@ where
                                 &self.config.load,
                             )
                             .await?;
-                        let cmd =
-                            call.provider_command(fresh.lease, fresh.version, fresh.now_sec)?;
-                        let provider_res = self.provider.initiate_payment(cmd.clone()).await;
+                        let (cmd, receipt) =
+                            call.authorize_send(fresh.view(), fresh.lease, fresh.now_sec)?;
+                        let provider_res = self.provider.initiate_payment(cmd).await;
 
-                        // 3. Reload fresh state and execute finish_initiation commit.
+                        // 3. Reload fresh state and execute finish_initiation commit using receipt.
                         let after = self
                             .repo
                             .refresh_orchestration_context(
@@ -190,7 +190,7 @@ where
                         let commit = match &provider_res {
                             Ok(resp) => finish_initiation(
                                 after.view(),
-                                *call,
+                                receipt,
                                 after.lease,
                                 after.now_sec,
                                 policy,
@@ -198,7 +198,7 @@ where
                             )?,
                             Err(PortError::ProviderRejected { code, .. }) => finish_initiation(
                                 after.view(),
-                                *call,
+                                receipt,
                                 after.lease,
                                 after.now_sec,
                                 policy,
@@ -208,7 +208,7 @@ where
                             )?,
                             Err(_) => finish_initiation(
                                 after.view(),
-                                *call,
+                                receipt,
                                 after.lease,
                                 after.now_sec,
                                 policy,
@@ -240,7 +240,7 @@ where
                     InquiryPlan::Call(call) => {
                         let raw_res = self
                             .inquiry_transport
-                            .fetch_signed_inquiry(call.query.clone())
+                            .fetch_signed_inquiry(call.query().clone())
                             .await;
                         let after = self
                             .repo
@@ -279,7 +279,10 @@ where
                             _ => None,
                         };
                         let lookup = match &stored_claim {
-                            Some(stored) => CreditLookup::Claimed(&stored.claim),
+                            Some(stored) => CreditLookup::Claimed {
+                                claim: &stored.claim,
+                                event: stored.event,
+                            },
                             None if matches!(
                                 &result,
                                 InquiryResult::Observation(Ok(InquiryObservation::Final(_)))
@@ -292,7 +295,7 @@ where
 
                         let commit = finish_inquiry(
                             after.view(),
-                            call,
+                            *call,
                             after.lease,
                             backoff,
                             after.now_sec,
@@ -317,7 +320,14 @@ where
         commit: &PaymentCommit,
     ) -> Result<(), WorkerError> {
         self.repo
-            .execute_payment_commit(ctx, commit, build_test_journal, &self.ledger, &self.outbox)
+            .execute_payment_commit(
+                ctx,
+                commit,
+                &self.config.load,
+                build_test_journal,
+                &self.ledger,
+                &self.outbox,
+            )
             .await?;
         Ok(())
     }

@@ -14,9 +14,9 @@ use domain::payment::routing::{
     Health, PaymentMethod, RankedCandidate, RouteDecision, RoutePolicy, RouteRequest, TieBreak,
 };
 use domain::{
-    AttemptId, AttemptStatus, Currency, EconomicEventId, EconomicEventIdentity, EnvironmentMode,
-    EvidenceNamespace, IntentId, IntentStatus, JournalEntryInput, Money, OperationId, OrderId,
-    OrderStatus, TenantContext, TenantId,
+    AttemptId, AttemptStatus, Currency, EconomicEventId, EconomicEventIdentity, EconomicEventKind,
+    EnvironmentMode, EvidenceNamespace, IntentId, IntentStatus, JournalEntryInput, Money,
+    OperationId, OrderId, OrderStatus, TenantContext, TenantId,
 };
 use sqlx::types::Uuid;
 use sqlx::{Postgres, Row, Transaction};
@@ -107,6 +107,7 @@ pub struct OrchestrationContext {
     pub active_attempt: Option<AttemptId>,
     pub other_attempts: Vec<AttemptStatus>,
     pub fulfill_late: bool,
+    pub collection_held: bool,
     pub inquiry: InquiryProgress,
 }
 
@@ -121,6 +122,7 @@ impl OrchestrationContext {
             active_attempt: self.active_attempt,
             other_attempts: &self.other_attempts,
             fulfill_late: self.fulfill_late,
+            collection_held: self.collection_held,
             inquiry: self.inquiry,
         }
     }
@@ -129,8 +131,7 @@ impl OrchestrationContext {
 #[derive(Debug, Clone)]
 pub struct StoredCreditClaim {
     pub claim: CreditClaim,
-    pub economic_event_id: EconomicEventId,
-    pub template_version: u32,
+    pub event: EconomicEventIdentity,
 }
 
 impl PaymentRepository {
@@ -151,6 +152,7 @@ impl PaymentRepository {
             .bind(ctx.mode().as_str())
             .execute(&mut *tx)
             .await?;
+
         let row = sqlx::query(
             "WITH candidate AS (
                  SELECT id
@@ -204,6 +206,7 @@ impl PaymentRepository {
             .bind(ctx.mode().as_str())
             .execute(&mut *tx)
             .await?;
+
         let loaded =
             load_orchestration_context_in_tx(&mut tx, ctx, job_id, Some(lease_token), cfg).await?;
         tx.commit().await?;
@@ -226,10 +229,11 @@ impl PaymentRepository {
             .bind(ctx.mode().as_str())
             .execute(&mut *tx)
             .await?;
+
         let row = sqlx::query(
             "SELECT c.tenant_id, c.mode::text AS mode_str, c.provider_key, c.provider_account_ref,
                     c.provider_tx_id, c.attempt_id, c.intent_id, c.operation_id,
-                    c.amount_minor, c.economic_event_id, c.template_version,
+                    c.amount_minor, c.economic_event_id, c.template_version, c.disposition,
                     i.order_id, o.merchant_reference
              FROM app.evidence_claims c
              JOIN app.payment_intents i ON i.id = c.intent_id
@@ -250,7 +254,7 @@ impl PaymentRepository {
         let Some(row) = row else {
             return Ok(None);
         };
-        let tenant_id: Uuid = row.try_get("tenant_id")?;
+        let tenant_uuid: Uuid = row.try_get("tenant_id")?;
         let mode_str: String = row.try_get("mode_str")?;
         let mode = if mode_str == "live" {
             EnvironmentMode::Live
@@ -262,9 +266,11 @@ impl PaymentRepository {
         let operation_id: Option<Uuid> = row.try_get("operation_id")?;
         let order_id: Uuid = row.try_get("order_id")?;
         let amount_minor: i64 = row.try_get("amount_minor")?;
-        let event_id: Option<Uuid> = row.try_get("economic_event_id")?;
-        let template_version: Option<i32> = row.try_get("template_version")?;
+        let event_id_opt: Option<Uuid> = row.try_get("economic_event_id")?;
+        let template_version_opt: Option<i32> = row.try_get("template_version")?;
+        let disposition_opt: Option<String> = row.try_get("disposition")?;
 
+        let tenant_id = TenantId::new(to_domain_uuid(tenant_uuid));
         let claim = CreditClaim {
             namespace: EvidenceNamespace {
                 provider: row.try_get("provider_key")?,
@@ -273,7 +279,7 @@ impl PaymentRepository {
             },
             provider_credit_id: row.try_get("provider_tx_id")?,
             payment: PaymentIdentity {
-                tenant: TenantContext::new(TenantId::new(to_domain_uuid(tenant_id)), mode),
+                tenant: TenantContext::new(tenant_id, mode),
                 order_id: OrderId::new(to_domain_uuid(order_id)),
                 attempt_id: AttemptId::new(to_domain_uuid(attempt_id)),
                 operation_id: OperationId::new(to_domain_uuid(operation_id.unwrap_or(attempt_id))),
@@ -283,20 +289,27 @@ impl PaymentRepository {
             amount: Money::new(amount_minor, Currency::Inr)
                 .map_err(|e| DbError::InvalidState(e.to_string()))?,
         };
-        Ok(Some(StoredCreditClaim {
-            claim,
-            economic_event_id: EconomicEventId::new(to_domain_uuid(
-                event_id.unwrap_or(operation_id.unwrap_or(attempt_id)),
-            )),
-            template_version: u32::try_from(template_version.unwrap_or(1)).unwrap_or(1),
-        }))
+        let kind = match disposition_opt.as_deref() {
+            Some("EXCESS" | "UNEXPECTED") => EconomicEventKind::PaymentExcessCredit,
+            _ => EconomicEventKind::PaymentCaptured,
+        };
+        let event = EconomicEventIdentity {
+            event_id: EconomicEventId::new(to_domain_uuid(event_id_opt.unwrap_or(attempt_id))),
+            tenant_id,
+            mode,
+            kind,
+            template_version: u32::try_from(template_version_opt.unwrap_or(1)).unwrap_or(1),
+        };
+        Ok(Some(StoredCreditClaim { claim, event }))
     }
 
-    /// Executes a `PaymentCommit` atomically in one PostgreSQL transaction with lease/version fencing.
+    /// Executes a `PaymentCommit` atomically in one PostgreSQL transaction with
+    /// `PaymentCommit::validate_against`, lease/version fencing, credit claim, ledger, and outbox.
     pub async fn execute_payment_commit<L, O, F>(
         &self,
         ctx: &TenantContext,
         commit: &PaymentCommit,
+        cfg: &OrchestrationLoadConfig,
         build_journal: F,
         ledger: &L,
         outbox: &O,
@@ -310,6 +323,7 @@ impl PaymentRepository {
         let attempt_uuid = to_sqlx_uuid(commit.guard.lease.job.attempt_id.as_uuid());
         let operation_uuid = to_sqlx_uuid(commit.guard.lease.job.operation_id.as_uuid());
         let intent_uuid = to_sqlx_uuid(commit.guard.intent_id.as_uuid());
+        let job_uuid = to_sqlx_uuid(commit.guard.lease.job_id);
         let lease_gen =
             i64::try_from(commit.guard.lease.generation.get()).map_err(|_| DbError::StaleLease)?;
         let expected_ver = i64::try_from(commit.guard.version.expected)
@@ -327,34 +341,25 @@ impl PaymentRepository {
             .execute(&mut *tx)
             .await?;
 
-        // 1. Database clock check for send_deadline
-        let db_now_i64: i64 = sqlx::query_scalar("SELECT extract(epoch from now())::bigint")
-            .fetch_one(&mut *tx)
-            .await?;
-        let db_now = u64::try_from(db_now_i64.max(0)).unwrap_or(0);
-        if let Some(deadline) = commit.guard.send_deadline
-            && db_now >= deadline
-        {
-            return Err(DbError::InvalidState("send deadline expired".to_owned()));
-        }
-
-        // 2. Lease fence check (FOR UPDATE)
+        // 1. Lock job row (FOR UPDATE) with exact job_id + attempt_id + operation_id + lease_token
         let job_kind_db = job_kind_to_db(commit.guard.lease.job.kind);
         let job_row = sqlx::query(
-            "SELECT id, job_kind, inquiry_completed
+            "SELECT id, inquiry_completed
              FROM app.payment_jobs
-             WHERE attempt_id = $1
-               AND operation_id = $2
+             WHERE id = $1
+               AND attempt_id = $2
+               AND operation_id = $3
                AND status = 'LEASED'
-               AND lease_token = $3
+               AND lease_token = $4
                AND lease_expires_at > now()
                AND (
-                   job_kind = $4
-                   OR ($4 = 'INITIATE' AND job_kind = 'DISPATCH')
-                   OR ($4 = 'INQUIRY' AND job_kind = 'INQUIRE')
+                   job_kind = $5
+                   OR ($5 = 'INITIATE' AND job_kind = 'DISPATCH')
+                   OR ($5 = 'INQUIRY' AND job_kind = 'INQUIRE')
                )
              FOR UPDATE",
         )
+        .bind(job_uuid)
         .bind(attempt_uuid)
         .bind(operation_uuid)
         .bind(lease_gen)
@@ -366,9 +371,9 @@ impl PaymentRepository {
         let job_id: Uuid = job_row.try_get("id")?;
         let current_inquiry_completed: i32 = job_row.try_get("inquiry_completed")?;
 
-        // 3. Aggregate version CAS on payment_intents (FOR UPDATE)
+        // 2. Lock intent row (FOR UPDATE) with exact version CAS
         let intent_row = sqlx::query(
-            "SELECT order_id, status, version
+            "SELECT order_id, status
              FROM app.payment_intents
              WHERE id = $1 AND version = $2
              FOR UPDATE",
@@ -382,7 +387,20 @@ impl PaymentRepository {
         let order_uuid: Uuid = intent_row.try_get("order_id")?;
         let old_intent_status: String = intent_row.try_get("status")?;
 
-        // 4. Update intent version (+ status / review_reason)
+        // 3. Re-validate the full PaymentCommit against locked DB state & DB clock
+        let locked = load_orchestration_context_in_tx(
+            &mut tx,
+            ctx,
+            job_id,
+            Some(commit.guard.lease.generation.get()),
+            cfg,
+        )
+        .await?;
+        commit
+            .validate_against(locked.view(), locked.lease, locked.now_sec)
+            .map_err(|e| DbError::InvalidState(format!("commit guard failed: {e:?}")))?;
+
+        // 4. Update intent version (+ status / review_reason / sticky collection_held)
         let next_intent_str = commit.intent.map(intent_status_str);
         let review_str = commit.review.map(|r| match r {
             ReviewReason::InquiryExhausted => "INQUIRY_EXHAUSTED",
@@ -392,12 +410,14 @@ impl PaymentRepository {
             "UPDATE app.payment_intents
              SET version = $1,
                  status = COALESCE($2, status),
-                 review_reason = COALESCE($3, review_reason)
-             WHERE id = $4 AND version = $5",
+                 review_reason = COALESCE($3, review_reason),
+                 collection_held = (collection_held OR $4)
+             WHERE id = $5 AND version = $6",
         )
         .bind(next_ver)
         .bind(next_intent_str)
         .bind(review_str)
+        .bind(commit.hold_collection)
         .bind(intent_uuid)
         .bind(expected_ver)
         .execute(&mut *tx)
@@ -479,7 +499,7 @@ impl PaymentRepository {
             .await?;
         }
 
-        // 7. Verified evidence + stable credit identity + atomic ledger posting
+        // 7. Verified evidence + distinct immutable economic event ID + atomic ledger posting
         if let Some(credit) = &commit.credit {
             let verified = commit.evidence.as_ref().ok_or_else(|| {
                 DbError::InvalidEvidence(
@@ -488,7 +508,10 @@ impl PaymentRepository {
             })?;
             let ev = verified.evidence();
             let raw_sha_hex = crate::encode_hex_32(&ev.raw_sha256);
-            let event_uuid = operation_uuid;
+            // Fresh event UUID distinct from operation_id (enforced by CreditPosting::economic_event)
+            let event_uuid: Uuid = sqlx::query_scalar("SELECT gen_random_uuid()")
+                .fetch_one(&mut *tx)
+                .await?;
             let event_id = EconomicEventId::new(to_domain_uuid(event_uuid));
             let template_version = 1_u32;
             let econ_event = credit
@@ -672,15 +695,15 @@ async fn load_orchestration_context_in_tx(
     let row = sqlx::query(
         "SELECT j.id AS job_id, j.attempt_id, j.operation_id, j.job_kind, j.status AS job_status,
                 j.lease_owner, j.lease_token, j.send_started, j.inquiry_completed,
-                extract(epoch from j.lease_expires_at)::bigint AS lease_expires_sec,
-                extract(epoch from j.last_inquiry_at)::bigint AS last_inquiry_sec,
-                extract(epoch from now())::bigint AS now_sec,
+                floor(extract(epoch from j.lease_expires_at))::bigint AS lease_expires_sec,
+                floor(extract(epoch from j.last_inquiry_at))::bigint AS last_inquiry_sec,
+                floor(extract(epoch from now()))::bigint AS now_sec,
                 a.intent_id, a.rail, a.provider_key, a.status AS attempt_status,
                 i.order_id, i.amount_minor, i.status AS intent_status, i.version AS intent_version,
-                i.fulfill_late,
+                i.fulfill_late, i.collection_held,
                 o.merchant_reference, o.status AS order_status,
-                extract(epoch from o.expires_at)::bigint AS order_expires_sec,
-                rs.policy_version, extract(epoch from rs.frozen_at)::bigint AS frozen_sec
+                floor(extract(epoch from o.expires_at))::bigint AS order_expires_sec,
+                rs.policy_version, floor(extract(epoch from rs.frozen_at))::bigint AS frozen_sec
          FROM app.payment_jobs j
          JOIN app.payment_attempts a ON a.id = j.attempt_id
          JOIN app.payment_intents i ON i.id = a.intent_id
@@ -810,6 +833,7 @@ async fn load_orchestration_context_in_tx(
                     operation_id,
                     kind,
                 },
+                job_id: to_domain_uuid(job_id),
                 generation,
             },
             expires_at: lease_expires_sec,
@@ -830,6 +854,7 @@ async fn load_orchestration_context_in_tx(
         active_attempt: active_attempt_uuid.map(|u| AttemptId::new(to_domain_uuid(u))),
         other_attempts,
         fulfill_late: row.try_get("fulfill_late")?,
+        collection_held: row.try_get("collection_held")?,
         inquiry: InquiryProgress {
             completed: u32::try_from(row.try_get::<i32, _>("inquiry_completed")?.max(0))
                 .unwrap_or(0),

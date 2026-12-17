@@ -298,6 +298,7 @@ async fn worker_orchestration_fencing_send_marker_expiry_and_rollback() {
         .execute_payment_commit(
             &ctx,
             &before_send,
+            &load_cfg,
             |_, _| unreachable!(),
             &MockLedger {
                 calls: AtomicUsize::new(0),
@@ -400,7 +401,10 @@ async fn worker_orchestration_fencing_send_marker_expiry_and_rollback() {
     tx_q.commit().await.expect("commit");
 
     let err_outbox = worker.run_once(&ctx).await;
-    assert!(err_outbox.is_err());
+    assert!(
+        err_outbox.is_err(),
+        "expected outbox error, got {err_outbox:?}"
+    );
     let after_rb = repo.get_payment(&ctx, &order_intent_id).await.expect("get");
     assert_eq!(after_rb.intent_status, "PROCESSING");
 
@@ -561,6 +565,7 @@ async fn worker_orchestration_fencing_send_marker_expiry_and_rollback() {
     repo.execute_payment_commit(
         &ctx,
         &before_send,
+        &load_cfg,
         |_, _| unreachable!(),
         &MockLedger {
             calls: AtomicUsize::new(0),
