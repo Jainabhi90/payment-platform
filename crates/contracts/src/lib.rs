@@ -9,7 +9,10 @@ pub use api::{
     serialize_refund_json,
 };
 pub use error::{ErrorBody, ErrorCode, ErrorEnvelope, FieldError};
-pub use events::{EventEnvelope, EventType, ExportManifestDto, ModeDto, PaymentEventData};
+pub use events::{
+    EventEnvelope, EventType, ExportManifestDto, ModeDto, PaymentEventData, RefundEventData,
+    serialize_refund_event_json,
+};
 pub use money::{MoneyDto, MoneyDtoError};
 
 #[cfg(test)]

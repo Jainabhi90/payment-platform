@@ -70,6 +70,31 @@ pub struct PaymentEventData {
     pub settlement_status: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefundEventData {
+    pub refund_id: String,
+    pub intent_id: String,
+    pub operation_id: String,
+    pub provider_key: String,
+    pub amount_minor: String,
+    pub currency: String,
+    pub status: String,
+}
+
+pub fn serialize_refund_event_json(d: &RefundEventData) -> String {
+    use crate::api::json_escape;
+    format!(
+        "{{\"refund_id\":{},\"intent_id\":{},\"operation_id\":{},\"provider_key\":{},\"amount_minor\":{},\"currency\":{},\"status\":{}}}",
+        json_escape(&d.refund_id),
+        json_escape(&d.intent_id),
+        json_escape(&d.operation_id),
+        json_escape(&d.provider_key),
+        json_escape(&d.amount_minor),
+        json_escape(&d.currency),
+        json_escape(&d.status),
+    )
+}
+
 /// Export manifest contract DTO for committed fact exports.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportManifestDto {

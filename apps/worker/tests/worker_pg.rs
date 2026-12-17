@@ -520,6 +520,20 @@ async fn worker_orchestration_fencing_send_marker_expiry_and_rollback() {
     assert_eq!(exp_att_snap.attempt_status, AttemptStatus::Failed);
 
     // 7. Send-marker crash recovery: send_started=true + expired lease -> transitions to UNKNOWN without redispatch
+    repo.upsert_sandbox_provider(
+        &ctx,
+        &database::SandboxProviderConfig {
+            provider_key: "fake_bank_upi_v1".to_owned(),
+            account_ref: "acct_02".to_owned(),
+            enabled: true,
+            priority: 1,
+            health: "HEALTHY".to_owned(),
+            fee_minor: 0,
+            supports_refunds: true,
+        },
+    )
+    .await
+    .expect("provider acct_02");
     let crash_order_res = repo
         .create_order(
             &ctx,

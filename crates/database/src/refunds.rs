@@ -1,7 +1,9 @@
 //! V1 refund persistence, atomic refundable balance reservations, multi-sandbox-provider
 //! configuration, and fenced refund job execution (A-V1-M1A).
 
-use contracts::{EventType, RefundResponse, serialize_refund_json};
+use contracts::{
+    EventType, RefundEventData, RefundResponse, serialize_refund_event_json, serialize_refund_json,
+};
 use domain::{
     Currency, EconomicEventId, EconomicEventIdentity, EconomicEventKind, JournalEntryInput, Money,
     NormalizedEvidence, NormalizedOutcome, RefundStatus, TenantContext,
@@ -91,6 +93,78 @@ impl PaymentRepository {
         .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Lists configured sandbox providers for `(tenant_id, mode)` in deterministic ranking order.
+    pub async fn list_sandbox_providers(
+        &self,
+        ctx: &TenantContext,
+    ) -> Result<Vec<SandboxProviderConfig>, DbError> {
+        let mut tx = begin_scoped_tx(&self.pool, ctx).await?;
+        let rows = sqlx::query(
+            "SELECT provider_key, account_ref, enabled, priority, health, fee_minor, supports_refunds
+             FROM app.sandbox_providers
+             ORDER BY (CASE WHEN health = 'HEALTHY' THEN 0 ELSE 1 END),
+                      priority ASC, fee_minor ASC, provider_key ASC, account_ref ASC",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| SandboxProviderConfig {
+                provider_key: r.get("provider_key"),
+                account_ref: r.get("account_ref"),
+                enabled: r.get("enabled"),
+                priority: r.get("priority"),
+                health: r.get("health"),
+                fee_minor: r.get("fee_minor"),
+                supports_refunds: r.get("supports_refunds"),
+            })
+            .collect())
+    }
+
+    /// Stable economic identity lookup for a refund credit by `(provider_key, account_ref, mode, provider_refund_id)`.
+    pub async fn lookup_refund_credit_claim(
+        &self,
+        ctx: &TenantContext,
+        provider_key: &str,
+        account_ref: &str,
+        provider_refund_id: &str,
+    ) -> Result<Option<(Uuid, EconomicEventIdentity)>, DbError> {
+        let mut tx = begin_scoped_tx(&self.pool, ctx).await?;
+        let row = sqlx::query(
+            "SELECT refund_id, economic_event_id, template_version
+             FROM app.refund_evidence_claims
+             WHERE provider_key = $1
+               AND provider_account_ref = $2
+               AND mode = $3::app.environment_mode
+               AND provider_refund_id = $4",
+        )
+        .bind(provider_key)
+        .bind(account_ref)
+        .bind(ctx.mode().as_str())
+        .bind(provider_refund_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        Ok(row.map(|r| {
+            let refund_id: Uuid = r.get("refund_id");
+            let event_uuid: Uuid = r.get("economic_event_id");
+            let template_version: i32 = r.get("template_version");
+            (
+                refund_id,
+                EconomicEventIdentity {
+                    event_id: EconomicEventId::from_bytes(*event_uuid.as_bytes()),
+                    tenant_id: ctx.tenant_id(),
+                    mode: ctx.mode(),
+                    kind: EconomicEventKind::RefundSucceeded,
+                    template_version: u32::try_from(template_version).unwrap_or(1),
+                },
+            )
+        }))
     }
 
     /// Creates an idempotent V1 refund, atomically reserving refundable balance on `payment_intents`
@@ -759,10 +833,15 @@ impl PaymentRepository {
             .await
             .map_err(|e| DbError::Integration(e.to_string()))?;
 
-        let payload = format!(
-            "{{\"refund_id\":\"{}\",\"intent_id\":\"{}\",\"operation_id\":\"{}\",\"status\":\"SUCCEEDED\",\"amount_minor\":{}}}",
-            refund_id, intent_uuid, operation_uuid, amount_minor
-        );
+        let payload = serialize_refund_event_json(&RefundEventData {
+            refund_id: refund_id.to_string(),
+            intent_id: intent_uuid.to_string(),
+            operation_id: operation_uuid.to_string(),
+            provider_key: provider_key.clone(),
+            amount_minor: evidence.amount.to_digit_string(),
+            currency: evidence.amount.currency().code().to_owned(),
+            status: "SUCCEEDED".to_owned(),
+        });
         outbox
             .enqueue_event(
                 &mut tx,
@@ -827,7 +906,7 @@ impl PaymentRepository {
         }
 
         let r_row = sqlx::query(
-            "SELECT intent_id, operation_id, amount_minor, status, version
+            "SELECT intent_id, operation_id, provider_key, amount_minor, currency::text AS currency, status, version
              FROM app.refunds WHERE id = $1 FOR UPDATE",
         )
         .bind(refund_id)
@@ -837,7 +916,9 @@ impl PaymentRepository {
 
         let intent_uuid: Uuid = r_row.try_get("intent_id")?;
         let operation_uuid: Uuid = r_row.try_get("operation_id")?;
+        let provider_key: String = r_row.try_get("provider_key")?;
         let amount_minor: i64 = r_row.try_get("amount_minor")?;
+        let currency_str: String = r_row.try_get("currency")?;
         let old_status: String = r_row.try_get("status")?;
         let old_version: i64 = r_row.try_get("version")?;
 
@@ -873,10 +954,15 @@ impl PaymentRepository {
         )
         .await?;
 
-        let payload = format!(
-            "{{\"refund_id\":\"{}\",\"intent_id\":\"{}\",\"operation_id\":\"{}\",\"status\":\"{}\",\"amount_minor\":{}}}",
-            refund_id, intent_uuid, operation_uuid, next_s, amount_minor
-        );
+        let payload = serialize_refund_event_json(&RefundEventData {
+            refund_id: refund_id.to_string(),
+            intent_id: intent_uuid.to_string(),
+            operation_id: operation_uuid.to_string(),
+            provider_key,
+            amount_minor: amount_minor.to_string(),
+            currency: currency_str.trim().to_owned(),
+            status: next_s.to_owned(),
+        });
         outbox
             .enqueue_event(
                 &mut tx,

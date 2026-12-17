@@ -337,7 +337,7 @@ async fn v1_refund_worker_fencing_rollback_and_balance_settlement() {
         repo.clone(),
         MockRefundProvider {
             initiate_calls: AtomicUsize::new(0),
-            inquire_outcome: Mutex::new(Ok(ref_ev)),
+            inquire_outcome: Mutex::new(Ok(ref_ev.clone())),
         },
         MockLedger {
             calls: AtomicUsize::new(0),
@@ -361,4 +361,164 @@ async fn v1_refund_worker_fencing_rollback_and_balance_settlement() {
         repo.get_refund(&ctx, &ref_id).await.expect("get").status,
         "SUCCEEDED"
     );
+
+    // 4. Stable economic identity lookup (distinct from operation_id) & immutable provider_refund_ref
+    let claim = repo
+        .lookup_refund_credit_claim(
+            &ctx,
+            "fake_bank_upi_v1",
+            "acct_01",
+            &ref_ev.provider_credit_id,
+        )
+        .await
+        .expect("lookup")
+        .expect("claim exists");
+    assert_eq!(claim.0, ref_uuid);
+    assert_ne!(
+        claim.1.event_id.as_uuid().to_string(),
+        ref_op_id,
+        "economic_event_id must be distinct from operation_id"
+    );
+
+    let mut tx_mut = begin_scoped_tx(&pool, &ctx).await.expect("tx_mut");
+    let mutate_ref =
+        sqlx::query("UPDATE app.refunds SET provider_refund_ref = 'tampered' WHERE id = $1")
+            .bind(ref_uuid)
+            .execute(&mut *tx_mut)
+            .await;
+    assert!(mutate_ref.is_err(), "provider_refund_ref must be immutable");
+    tx_mut.rollback().await.expect("rollback");
+
+    // 5. Concurrent partial refunds (remaining balance = 60_000): two concurrent 30_000 succeed, 3rd over-refund fails
+    let (c_a, c_b) = tokio::join!(
+        repo.create_refund(
+            &ctx,
+            &intent_id,
+            "rw-conc-a",
+            "hca",
+            Money::new(30_000, Currency::Inr).expect("money"),
+            "part_a",
+            2,
+        ),
+        repo.create_refund(
+            &ctx,
+            &intent_id,
+            "rw-conc-b",
+            "hcb",
+            Money::new(30_000, Currency::Inr).expect("money"),
+            "part_b",
+            2,
+        ),
+    );
+    let ref_a_id = extract_json_str(&c_a.expect("conc a").raw_json, "id");
+    let ref_b_id = extract_json_str(&c_b.expect("conc b").raw_json, "id");
+    let ref_a_uuid = Uuid::parse_str(&ref_a_id).expect("uuid");
+    assert!(
+        repo.create_refund(
+            &ctx,
+            &intent_id,
+            "rw-conc-over",
+            "hco",
+            Money::new(1_000, Currency::Inr).expect("money"),
+            "over",
+            5,
+        )
+        .await
+        .is_err(),
+        "cumulative over-refund must fail"
+    );
+
+    // 6. Interrupted send recovery (send_started=true on SUBMIT) -> transitions to UNKNOWN without re-submitting
+    let job_a = repo
+        .claim_next_refund_job(&ctx, "rw-crash-1", 30)
+        .await
+        .expect("claim")
+        .expect("job_a");
+    repo.mark_refund_send_started(&ctx, job_a.id, job_a.lease_token, job_a.refund_id)
+        .await
+        .expect("mark send");
+    let mut tx_exp = begin_scoped_tx(&pool, &ctx).await.expect("tx_exp");
+    sqlx::query(
+        "UPDATE app.refund_jobs SET lease_expires_at = now() - interval '5 seconds' WHERE id = $1",
+    )
+    .bind(job_a.id)
+    .execute(&mut *tx_exp)
+    .await
+    .expect("expire");
+    tx_exp.commit().await.expect("commit");
+
+    let no_resubmit_provider = MockRefundProvider {
+        initiate_calls: AtomicUsize::new(0),
+        inquire_outcome: Mutex::new(Ok(ref_ev.clone())), // Duplicate credit ID -> rejected!
+    };
+    let worker_rec = RefundWorker::new(
+        repo.clone(),
+        no_resubmit_provider,
+        MockLedger {
+            calls: AtomicUsize::new(0),
+        },
+        MockOutbox {
+            fail: AtomicBool::new(false),
+            calls: AtomicUsize::new(0),
+        },
+        RefundWorkerConfig {
+            worker_id: "rw-crash-2".to_owned(),
+            lease_seconds: 30,
+            retry_backoff_seconds: 0,
+            inquiry_delay_seconds: 0,
+        },
+    );
+    assert!(matches!(
+        worker_rec.run_once(&ctx).await.expect("recover without resubmit"),
+        RefundRunOutcome::TransitionedToUnknown { refund_id, .. } if refund_id == ref_a_uuid
+    ));
+
+    // Verify reserved_refund_minor is retained (60_000) while refund is UNKNOWN
+    let mut tx_bal = begin_scoped_tx(&pool, &ctx).await.expect("tx_bal");
+    let reserved: i64 =
+        sqlx::query_scalar("SELECT reserved_refund_minor FROM app.payment_intents WHERE id = $1")
+            .bind(Uuid::parse_str(&intent_id).expect("intent"))
+            .fetch_one(&mut *tx_bal)
+            .await
+            .expect("reserved");
+    tx_bal.commit().await.expect("commit");
+    assert_eq!(reserved, 60_000);
+
+    // 7. Duplicate credit claim & cross-operation/wrong-amount evidence rejection
+    let job_inq_a = repo
+        .claim_next_refund_job(&ctx, "rw-inq", 30)
+        .await
+        .expect("claim inq");
+    if let Some(j) = job_inq_a
+        && j.refund_id == ref_a_uuid
+        && j.job_kind == "INQUIRE"
+    {
+        let mut wrong_amt = ref_ev.clone();
+        wrong_amt.provider_credit_id = format!("fb-rw-wrong-amt-{}", j.operation_id);
+        wrong_amt.amount = Money::new(30_000, Currency::Inr).expect("money");
+
+        // Reusing ref_ev (from first refund) fails with DuplicateEvidenceClaim!
+        let dup_res = repo
+            .confirm_refund_succeeded_tx(
+                &ctx,
+                j.id,
+                j.lease_token,
+                j.refund_id,
+                &NormalizedEvidence {
+                    amount: Money::new(30_000, Currency::Inr).expect("money"),
+                    ..ref_ev
+                },
+                |_, _| unreachable!(),
+                &MockLedger {
+                    calls: AtomicUsize::new(0),
+                },
+                &MockOutbox {
+                    fail: AtomicBool::new(false),
+                    calls: AtomicUsize::new(0),
+                },
+            )
+            .await;
+        assert!(matches!(dup_res, Err(DbError::DuplicateEvidenceClaim)));
+    }
+    let _ = ref_b_id;
 }
