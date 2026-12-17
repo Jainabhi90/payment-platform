@@ -63,3 +63,25 @@ fn error_envelope_and_event_envelope_construct_cleanly() {
     };
     assert_eq!(manifest.row_count, 1);
 }
+
+#[test]
+fn payment_orchestration_notices_keep_the_v1_wire_names() {
+    use domain::payment::orchestration::PaymentNotice;
+    use serde::{
+        Deserialize,
+        de::value::{Error, StrDeserializer},
+    };
+
+    for (notice, wire_name) in [
+        (PaymentNotice::Processing, "payment.processing"),
+        (PaymentNotice::Paid, "payment.paid"),
+        (PaymentNotice::Failed, "payment.failed"),
+        (PaymentNotice::ReviewOpened, "payment.review_opened"),
+    ] {
+        let wire = StrDeserializer::<Error>::new(wire_name);
+        assert_eq!(
+            EventType::deserialize(wire).unwrap(),
+            EventType::from(notice)
+        );
+    }
+}

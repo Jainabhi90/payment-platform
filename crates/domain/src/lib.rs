@@ -1,6 +1,7 @@
 pub mod evidence;
 pub mod id;
 pub mod money;
+pub mod payment;
 pub mod ports;
 pub mod state;
 pub mod tenant;
