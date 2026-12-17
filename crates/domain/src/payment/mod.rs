@@ -3,6 +3,7 @@
 pub mod evidence;
 pub mod orchestration;
 pub mod recovery;
+pub mod refund;
 pub mod routing;
 
 use crate::{AttemptStatus, IntentStatus, InvalidStateTransition, OrderStatus};

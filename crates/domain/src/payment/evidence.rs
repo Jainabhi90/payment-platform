@@ -58,6 +58,13 @@ pub struct InquiryTimePolicy {
     pub max_future_skew: u64,
 }
 
+impl InquiryTimePolicy {
+    pub(super) fn covers(self, signed_at: u64, now: u64) -> bool {
+        now.saturating_sub(signed_at) <= self.max_age
+            && signed_at.saturating_sub(now) <= self.max_future_skew
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EvidenceError {
     Authentication,
@@ -111,9 +118,7 @@ impl VerifiedFinalInquiry {
     }
 
     pub(super) fn fresh_at(&self, now: u64) -> bool {
-        self.time.now <= now
-            && now.saturating_sub(self.signed_at) <= self.time.max_age
-            && self.signed_at.saturating_sub(now) <= self.time.max_future_skew
+        self.time.now <= now && self.time.covers(self.signed_at, now)
     }
 
     pub(super) fn matches_expected(&self, expected: &ExpectedInquiry) -> bool {
@@ -148,8 +153,7 @@ pub fn verify_inquiry(
             EvidenceError::Key,
         ),
         (
-            time.now.saturating_sub(claims.signed_at) <= time.max_age
-                && claims.signed_at.saturating_sub(time.now) <= time.max_future_skew,
+            time.covers(claims.signed_at, time.now),
             EvidenceError::Timestamp,
         ),
         (
