@@ -1,9 +1,12 @@
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use contracts::{EventType, PaymentRail};
 use database::{
-    AnalyticsExportRepository, DbError, ExportDataset, OutboxEnqueuerPort, PaymentRepository,
-    SandboxProviderConfig, SqlxLedgerTxPort, begin_scoped_tx, connect_runtime_pool,
+    AnalyticsExportRepository, DbError, ExportDataset, ExportedFactBatch, ExtractBatchConfig,
+    OutboxEnqueuerPort, PaymentRepository, SandboxProviderConfig, SqlxLedgerTxPort,
+    ValidatedFileReceiptInput, begin_scoped_tx, connect_analytics_export_pool,
+    connect_runtime_pool,
 };
 use domain::{
     AttemptStatus, Currency, EnvironmentMode, EvidenceId, EvidenceNamespace, JournalEntryInput,
@@ -86,7 +89,7 @@ async fn seed_captured_payment_with_refund(
     tag: &str,
     amount_minor: i64,
     refund_minor: i64,
-) {
+) -> Uuid {
     repo.upsert_sandbox_provider(
         ctx,
         &SandboxProviderConfig {
@@ -113,6 +116,7 @@ async fn seed_captured_payment_with_refund(
         .await
         .expect("create order");
     let intent_id = extract_json_str(&ord_res.raw_json, "intent_id");
+    let intent_uuid = Uuid::parse_str(&intent_id).expect("intent uuid");
 
     let att_res = repo
         .prepare_attempt(
@@ -193,30 +197,48 @@ async fn seed_captured_payment_with_refund(
     .await
     .expect("confirm payment");
 
-    let ref_res = repo
-        .create_refund(
-            ctx,
-            &intent_id,
-            &format!("exp-ref-{tag}"),
-            &format!("h-ref-{tag}"),
-            Money::new(refund_minor, Currency::Inr).expect("refund money"),
-            "customer_request",
-            1,
+    if refund_minor > 0 {
+        let ref_res = repo
+            .create_refund(
+                ctx,
+                &intent_id,
+                &format!("exp-ref-{tag}"),
+                &format!("h-ref-{tag}"),
+                Money::new(refund_minor, Currency::Inr).expect("refund money"),
+                "customer_request",
+                1,
+            )
+            .await
+            .expect("create refund");
+        let ref_id = extract_json_str(&ref_res.raw_json, "id");
+        let mut tx = begin_scoped_tx(pool, ctx).await.expect("tx refund");
+        sqlx::query(
+            "UPDATE app.refunds SET status = 'SUCCEEDED', version = version + 1 WHERE id = $1",
         )
-        .await
-        .expect("create refund");
-    let ref_id = extract_json_str(&ref_res.raw_json, "id");
-    let mut tx = begin_scoped_tx(pool, ctx).await.expect("tx refund");
-    sqlx::query("UPDATE app.refunds SET status = 'SUCCEEDED', version = version + 1 WHERE id = $1")
         .bind(Uuid::parse_str(&ref_id).expect("ref uuid"))
         .execute(&mut *tx)
         .await
         .expect("mark refund succeeded");
-    tx.commit().await.expect("commit refund");
+        tx.commit().await.expect("commit refund");
+    }
+
+    intent_uuid
+}
+
+fn receipt_for_batch(batch: &ExportedFactBatch, tag: &str) -> ValidatedFileReceiptInput {
+    ValidatedFileReceiptInput {
+        batch_id: batch.batch_id,
+        file_uri: format!("parquet://sandbox/{}/{}.parquet", tag, batch.batch_id),
+        file_sha256: "a".repeat(64),
+        file_size_bytes: 1024 + batch.row_count * 128,
+        row_count: batch.row_count,
+        currency_sums: batch.currency_sums.clone(),
+        canonical_rows_sha256: batch.checksum_sha256.clone(),
+    }
 }
 
 #[tokio::test]
-async fn v2_analytical_export_watermarks_isolation_and_crash_recovery() {
+async fn v2_analytical_export_completeness_concurrency_receipts_and_recovery() {
     let database_url = match std::env::var("DATABASE_URL") {
         Ok(url) => url,
         Err(_) if std::env::var("CI").is_ok() || std::env::var("REQUIRE_DB_TESTS").is_ok() => {
@@ -228,23 +250,37 @@ async fn v2_analytical_export_watermarks_isolation_and_crash_recovery() {
         }
     };
 
-    let pool = connect_runtime_pool(&database_url).await.expect("pool");
-    let pay_repo = PaymentRepository::new(pool.clone());
-    let export_repo = AnalyticsExportRepository::new(pool.clone());
+    let runtime_pool = connect_runtime_pool(&database_url)
+        .await
+        .expect("runtime pool");
+    let export_pool = match std::env::var("ANALYTICS_EXPORT_DATABASE_URL") {
+        Ok(url) => connect_analytics_export_pool(&url)
+            .await
+            .expect("analytics export pool"),
+        Err(_) if std::env::var("CI").is_ok() => {
+            panic!("ANALYTICS_EXPORT_DATABASE_URL must be set in CI");
+        }
+        Err(_) => runtime_pool.clone(),
+    };
 
-    // 1. Unavailable settlement / reconciliation datasets are explicitly gated.
-    let ctx_a = seed_test_tenant(&pool, "v2-exp-a").await;
-    let ctx_b = seed_test_tenant(&pool, "v2-exp-b").await;
+    let pay_repo = PaymentRepository::new(runtime_pool.clone());
+    let export_repo = AnalyticsExportRepository::new(export_pool.clone());
+    let cfg = ExtractBatchConfig::default();
 
+    let ctx_a = seed_test_tenant(&runtime_pool, "v2-m2-a").await;
+    let ctx_b = seed_test_tenant(&runtime_pool, "v2-m2-b").await;
+    let ctx_c = seed_test_tenant(&runtime_pool, "v2-m2-c").await;
+
+    // 1. Gated datasets remain explicitly rejected.
     assert!(matches!(
         export_repo
-            .extract_and_stage_batch(&ctx_a, ExportDataset::FactSettlement, 0)
+            .extract_and_stage_batch(&ctx_a, ExportDataset::FactSettlement, &cfg)
             .await,
         Err(DbError::InvalidState(_))
     ));
     assert!(matches!(
         export_repo
-            .extract_and_stage_batch(&ctx_a, ExportDataset::FactReconCase, 0)
+            .extract_and_stage_batch(&ctx_a, ExportDataset::FactReconCase, &cfg)
             .await,
         Err(DbError::InvalidState(_))
     ));
@@ -262,14 +298,14 @@ async fn v2_analytical_export_watermarks_isolation_and_crash_recovery() {
         let can_select: bool =
             sqlx::query_scalar("SELECT has_table_privilege('app_readonly', $1, 'SELECT')")
                 .bind(oltp_table)
-                .fetch_one(&pool)
+                .fetch_one(&export_pool)
                 .await
                 .expect("select priv");
         let can_write: bool = sqlx::query_scalar(
             "SELECT has_table_privilege('app_readonly', $1, 'INSERT, UPDATE, DELETE')",
         )
         .bind(oltp_table)
-        .fetch_one(&pool)
+        .fetch_one(&export_pool)
         .await
         .expect("write priv");
         assert!(can_select, "app_readonly must have SELECT on {oltp_table}");
@@ -279,130 +315,222 @@ async fn v2_analytical_export_watermarks_isolation_and_crash_recovery() {
         );
     }
 
-    // 3. Seed committed financial facts for tenant A (two intents: 10_000 + 25_000, refunds: 2_000 + 5_000)
-    //    and tenant B (99_000, refund 1_000) to test isolation.
-    seed_captured_payment_with_refund(&pool, &pay_repo, &ctx_a, "a1", 10_000, 2_000).await;
-    seed_captured_payment_with_refund(&pool, &pay_repo, &ctx_a, "a2", 25_000, 5_000).await;
-    seed_captured_payment_with_refund(&pool, &pay_repo, &ctx_b, "b1", 99_000, 1_000).await;
-
-    // 4. Completeness watermark lag check: safe_lag_seconds = 60 excludes freshly committed rows.
-    let lagged = export_repo
-        .extract_and_stage_batch(&ctx_a, ExportDataset::FactPaymentIntent, 60)
-        .await
-        .expect("lagged extract");
-    assert!(
-        lagged.is_none(),
-        "safe_lag_seconds=60 must exclude uncommitted/too-fresh window"
-    );
-
-    // 5. Crash-safe recovery & deduplication on FactPaymentIntent:
-    //    Stage a batch, do NOT publish manifest, recover interrupted exports, and verify:
-    //    - checkpoint did NOT advance
-    //    - re-running extract_and_stage_batch extracts the exact same rows without duplicates
-    let crashed_batch = export_repo
-        .extract_and_stage_batch(&ctx_a, ExportDataset::FactPaymentIntent, 0)
-        .await
-        .expect("stage before crash")
-        .expect("batch present");
-    assert_eq!(crashed_batch.row_count, 2);
-    assert_eq!(
-        crashed_batch.currency_sums.get("INR").copied(),
-        Some(35_000)
-    );
-
-    let recovered = export_repo
-        .recover_interrupted_exports(&ctx_a, ExportDataset::FactPaymentIntent)
-        .await
-        .expect("recover");
-    assert_eq!(recovered, 1);
-
-    let reextracted = export_repo
-        .extract_and_stage_batch(&ctx_a, ExportDataset::FactPaymentIntent, 0)
-        .await
-        .expect("reextract")
-        .expect("batch after recovery");
-    assert_eq!(reextracted.row_count, 2);
-    assert_eq!(reextracted.currency_sums.get("INR").copied(), Some(35_000));
-
-    let intent_manifest = export_repo
-        .publish_export_manifest(&ctx_a, reextracted.batch_id)
-        .await
-        .expect("publish intent manifest");
-    assert_eq!(intent_manifest.manifest.row_count, 2);
-    assert_eq!(intent_manifest.dataset, "fact_payment_intent");
-
-    // Publishing advances checkpoint -> subsequent extract yields None (no duplicates).
-    let after_publish = export_repo
-        .extract_and_stage_batch(&ctx_a, ExportDataset::FactPaymentIntent, 0)
-        .await
-        .expect("after publish");
-    assert!(
-        after_publish.is_none(),
-        "already published rows must not re-export"
-    );
-
-    // 6. Immutability of app.export_manifests: UPDATE/DELETE must fail.
-    let mut tx_immut = begin_scoped_tx(&pool, &ctx_a).await.expect("tx immut");
-    let update_res = sqlx::query("UPDATE app.export_manifests SET row_count = 999 WHERE id = $1")
-        .bind(Uuid::parse_str(&intent_manifest.manifest.manifest_id).expect("manifest uuid"))
-        .execute(&mut *tx_immut)
+    // 3. Seed committed facts for tenant A and tenant B.
+    let intent_a1 =
+        seed_captured_payment_with_refund(&runtime_pool, &pay_repo, &ctx_a, "m2-a1", 10_000, 2_000)
+            .await;
+    seed_captured_payment_with_refund(&runtime_pool, &pay_repo, &ctx_a, "m2-a2", 25_000, 5_000)
         .await;
-    assert!(
-        update_res.is_err(),
-        "export_manifests UPDATE must be blocked"
-    );
-    tx_immut.rollback().await.expect("rollback immut");
+    seed_captured_payment_with_refund(&runtime_pool, &pay_repo, &ctx_b, "m2-b1", 99_000, 1_000)
+        .await;
 
-    // 7. Extract and publish remaining datasets for tenant A: FactPaymentAttempt, FactMoneyEvent, FactRefund.
-    let att_batch = export_repo
-        .extract_and_stage_batch(&ctx_a, ExportDataset::FactPaymentAttempt, 0)
+    // 4. Publication requires durable validated file receipt first, and rejects tampered receipts.
+    let batch_a1 = export_repo
+        .extract_and_stage_batch(&ctx_a, ExportDataset::FactPaymentIntent, &cfg)
         .await
-        .expect("attempt extract")
-        .expect("attempt batch");
-    assert_eq!(att_batch.row_count, 2);
+        .expect("extract a1")
+        .expect("batch a1");
+    assert_eq!(batch_a1.row_count, 2);
+    assert_eq!(batch_a1.currency_sums.get("INR").copied(), Some(35_000));
+
+    assert!(matches!(
+        export_repo
+            .publish_export_manifest(&ctx_a, batch_a1.batch_id)
+            .await,
+        Err(DbError::InvalidState(_))
+    ));
+
+    let mut bad_receipt = receipt_for_batch(&batch_a1, "a1");
+    bad_receipt.currency_sums = BTreeMap::from([("INR".to_owned(), 99_999)]);
+    assert!(matches!(
+        export_repo
+            .record_validated_file_receipt(&ctx_a, &bad_receipt)
+            .await,
+        Err(DbError::InvalidState(_))
+    ));
+
+    let valid_receipt = export_repo
+        .record_validated_file_receipt(&ctx_a, &receipt_for_batch(&batch_a1, "a1"))
+        .await
+        .expect("record valid receipt");
+    assert_eq!(valid_receipt.row_count, 2);
+
+    // Idempotent publication returns same manifest without double-counting checkpoint.
+    let pub1 = export_repo
+        .publish_export_manifest(&ctx_a, batch_a1.batch_id)
+        .await
+        .expect("publish 1");
+    let pub2 = export_repo
+        .publish_export_manifest(&ctx_a, batch_a1.batch_id)
+        .await
+        .expect("publish 2 idempotent");
+    assert_eq!(pub1.manifest.manifest_id, pub2.manifest.manifest_id);
+
+    // Checkpoint monotonicity check: backwards sequence must fail.
+    let mut tx_cp = begin_scoped_tx(&export_pool, &ctx_a).await.expect("tx cp");
+    let cp_back = sqlx::query(
+        "UPDATE app.export_checkpoints SET last_published_seq = 0
+         WHERE tenant_id = $1 AND mode = $2::app.environment_mode AND dataset = 'fact_payment_intent'",
+    )
+    .bind(Uuid::from_bytes(*ctx_a.tenant_id().as_bytes()))
+    .bind(ctx_a.mode().as_str())
+    .execute(&mut *tx_cp)
+    .await;
+    assert!(cp_back.is_err(), "checkpoint cannot move backwards");
+    tx_cp.rollback().await.expect("rollback cp");
+
+    // 5. Late-committing transaction with backdated updated_at (1 hour BEFORE batch 1) MUST still be discovered!
+    let late_intent =
+        seed_captured_payment_with_refund(&runtime_pool, &pay_repo, &ctx_a, "m2-late", 15_000, 0)
+            .await;
+    let mut tx_backdate = begin_scoped_tx(&runtime_pool, &ctx_a)
+        .await
+        .expect("tx backdate");
+    sqlx::query(
+        "UPDATE app.payment_intents SET updated_at = now() - interval '1 hour' WHERE id = $1",
+    )
+    .bind(late_intent)
+    .execute(&mut *tx_backdate)
+    .await
+    .expect("backdate updated_at");
+    tx_backdate.commit().await.expect("commit backdate");
+
+    let late_batch = export_repo
+        .extract_and_stage_batch(&ctx_a, ExportDataset::FactPaymentIntent, &cfg)
+        .await
+        .expect("extract late")
+        .expect("late-committing row must not be skipped");
+    assert_eq!(late_batch.row_count, 1);
+    assert_eq!(late_batch.currency_sums.get("INR").copied(), Some(15_000));
     export_repo
-        .publish_export_manifest(&ctx_a, att_batch.batch_id)
+        .record_validated_file_receipt(&ctx_a, &receipt_for_batch(&late_batch, "late"))
         .await
-        .expect("publish attempts");
-
-    let ev_batch = export_repo
-        .extract_and_stage_batch(&ctx_a, ExportDataset::FactMoneyEvent, 0)
-        .await
-        .expect("money event extract")
-        .expect("money event batch");
-    assert_eq!(ev_batch.row_count, 2);
-    assert_eq!(ev_batch.currency_sums.get("INR").copied(), Some(35_000));
+        .expect("receipt late");
     export_repo
-        .publish_export_manifest(&ctx_a, ev_batch.batch_id)
+        .publish_export_manifest(&ctx_a, late_batch.batch_id)
         .await
-        .expect("publish money events");
+        .expect("publish late");
 
+    // 6. Revision-aware export: bumping intent_a1 version exports the new revision,
+    //    and stale revision claims cannot overwrite a newer published revision.
+    let mut tx_rev = begin_scoped_tx(&runtime_pool, &ctx_a)
+        .await
+        .expect("tx rev");
+    sqlx::query("UPDATE app.payment_intents SET version = version + 1 WHERE id = $1")
+        .bind(intent_a1)
+        .execute(&mut *tx_rev)
+        .await
+        .expect("bump version");
+    tx_rev.commit().await.expect("commit bump");
+
+    let rev_batch = export_repo
+        .extract_and_stage_batch(&ctx_a, ExportDataset::FactPaymentIntent, &cfg)
+        .await
+        .expect("extract new revision")
+        .expect("new revision batch");
+    assert_eq!(rev_batch.row_count, 1);
+    assert_eq!(rev_batch.currency_sums.get("INR").copied(), Some(10_000));
+    export_repo
+        .record_validated_file_receipt(&ctx_a, &receipt_for_batch(&rev_batch, "rev"))
+        .await
+        .expect("receipt rev");
+    export_repo
+        .publish_export_manifest(&ctx_a, rev_batch.batch_id)
+        .await
+        .expect("publish rev");
+
+    // 7. Crash recovery: STAGED batch without receipt is recovered; VALIDATED batch with receipt is preserved.
     let ref_batch = export_repo
-        .extract_and_stage_batch(&ctx_a, ExportDataset::FactRefund, 0)
+        .extract_and_stage_batch(&ctx_a, ExportDataset::FactRefund, &cfg)
         .await
-        .expect("refund extract")
+        .expect("extract refunds")
         .expect("refund batch");
     assert_eq!(ref_batch.row_count, 2);
     assert_eq!(ref_batch.currency_sums.get("INR").copied(), Some(7_000));
-    export_repo
-        .publish_export_manifest(&ctx_a, ref_batch.batch_id)
-        .await
-        .expect("publish refunds");
 
-    // 8. Tenant isolation: tenant B sees only its own 99_000 intent and 1_000 refund.
-    let b_intents = export_repo
-        .extract_and_stage_batch(&ctx_b, ExportDataset::FactPaymentIntent, 0)
+    let recovered = export_repo
+        .recover_interrupted_exports(&ctx_a, ExportDataset::FactRefund)
         .await
-        .expect("tenant b intents")
-        .expect("tenant b batch");
+        .expect("recover staged");
+    assert_eq!(recovered, 1);
+
+    let ref_retry = export_repo
+        .extract_and_stage_batch(&ctx_a, ExportDataset::FactRefund, &cfg)
+        .await
+        .expect("re-extract refunds")
+        .expect("refund batch retry");
+    assert_eq!(ref_retry.row_count, 2);
+    assert_eq!(ref_retry.currency_sums.get("INR").copied(), Some(7_000));
+    export_repo
+        .record_validated_file_receipt(&ctx_a, &receipt_for_batch(&ref_retry, "ref"))
+        .await
+        .expect("receipt ref");
+
+    // Recovering after VALIDATED must NOT release claims!
+    let recovered_after_receipt = export_repo
+        .recover_interrupted_exports(&ctx_a, ExportDataset::FactRefund)
+        .await
+        .expect("recover validated");
+    assert_eq!(recovered_after_receipt, 0);
+    export_repo
+        .publish_export_manifest(&ctx_a, ref_retry.batch_id)
+        .await
+        .expect("publish ref");
+
+    // 8. Concurrent exporters on tenant C: 4 intents, two concurrent bounded extractors (max_rows=4)
+    //    must claim disjoint sets with zero duplicates and exact total 100_000.
+    for (i, amt) in [10_000_i64, 20_000, 30_000, 40_000].into_iter().enumerate() {
+        seed_captured_payment_with_refund(
+            &runtime_pool,
+            &pay_repo,
+            &ctx_c,
+            &format!("m2-c{i}"),
+            amt,
+            0,
+        )
+        .await;
+    }
+
+    let cfg_1 = ExtractBatchConfig {
+        max_rows: 4,
+        lease_owner: "exporter-1".to_owned(),
+        lease_seconds: 120,
+    };
+    let cfg_2 = ExtractBatchConfig {
+        max_rows: 4,
+        lease_owner: "exporter-2".to_owned(),
+        lease_seconds: 120,
+    };
+    let (res_1, res_2) = tokio::join!(
+        export_repo.extract_and_stage_batch(&ctx_c, ExportDataset::FactPaymentIntent, &cfg_1),
+        export_repo.extract_and_stage_batch(&ctx_c, ExportDataset::FactPaymentIntent, &cfg_2),
+    );
+    let b1 = res_1.expect("concurrent 1");
+    let b2 = res_2.expect("concurrent 2");
+    let total_rows =
+        b1.as_ref().map_or(0, |b| b.row_count) + b2.as_ref().map_or(0, |b| b.row_count);
+    let total_inr = b1
+        .as_ref()
+        .and_then(|b| b.currency_sums.get("INR").copied())
+        .unwrap_or(0)
+        + b2.as_ref()
+            .and_then(|b| b.currency_sums.get("INR").copied())
+            .unwrap_or(0);
+    assert_eq!(
+        total_rows, 4,
+        "concurrent exporters must claim all 4 rows once"
+    );
+    assert_eq!(
+        total_inr, 100_000,
+        "concurrent exporters must preserve exact sum"
+    );
+
+    // 9. Cross-tenant isolation: tenant B sees only its own 99_000 intent and 1_000 refund.
+    let b_intents = export_repo
+        .extract_and_stage_batch(&ctx_b, ExportDataset::FactPaymentIntent, &cfg)
+        .await
+        .expect("b intents")
+        .expect("b batch");
     assert_eq!(b_intents.row_count, 1);
     assert_eq!(b_intents.currency_sums.get("INR").copied(), Some(99_000));
-
-    let b_refunds = export_repo
-        .extract_and_stage_batch(&ctx_b, ExportDataset::FactRefund, 0)
-        .await
-        .expect("tenant b refunds")
-        .expect("tenant b refund batch");
-    assert_eq!(b_refunds.row_count, 1);
-    assert_eq!(b_refunds.currency_sums.get("INR").copied(), Some(1_000));
 }

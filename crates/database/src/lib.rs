@@ -107,6 +107,26 @@ pub async fn connect_runtime_pool(database_url: &str) -> Result<PgPool, DbError>
         .map_err(DbError::from)
 }
 
+/// Connect a dedicated least-privilege analytics export pool (`gateway_exporter` -> `SET ROLE app_readonly`).
+pub async fn connect_analytics_export_pool(database_url: &str) -> Result<PgPool, DbError> {
+    let opts = PgConnectOptions::from_str(database_url)
+        .map_err(|e| DbError::Unexpected(e.to_string()))?
+        .application_name("payment-analytics-exporter");
+
+    PgPoolOptions::new()
+        .max_connections(5)
+        .acquire_timeout(Duration::from_secs(5))
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("SET ROLE app_readonly").execute(conn).await?;
+                Ok(())
+            })
+        })
+        .connect_with(opts)
+        .await
+        .map_err(DbError::from)
+}
+
 /// Begin a transaction with transaction-scoped `app.tenant_id` and `app.mode`.
 pub async fn begin_scoped_tx<'a>(
     pool: &'a PgPool,

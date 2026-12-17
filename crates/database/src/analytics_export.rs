@@ -1,10 +1,13 @@
-//! Committed PostgreSQL analytical export foundation (A-V2-M1A).
+//! Committed PostgreSQL analytical export foundation (A-V2-M1A / A-V2-M2A).
 //!
 //! Strictly read-only on OLTP tables (`orders`, `payment_intents`, `payment_attempts`,
-//! `evidence_claims`, `refunds`, `refund_evidence_claims`). Writes only to `app.export_*`
-//! tables using completeness watermarks `(updated_at, id)` and durable event claims.
+//! `evidence_claims`, `refunds`, `refund_evidence_claims`).
+//! Uses durable unexported-event discovery (`NOT EXISTS` on `app.export_event_claims`),
+//! bounded batch extraction, lease fencing, durable validated file receipts,
+//! canonical row checksums, and monotonic checkpoints.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
 
 use contracts::ExportManifestDto;
 use domain::TenantContext;
@@ -33,6 +36,23 @@ impl ExportDataset {
             Self::FactSettlement | Self::FactReconCase => Err(DbError::InvalidState(
                 "dataset gated: settlement and reconciliation tables are unavailable in this milestone".to_owned(),
             )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractBatchConfig {
+    pub max_rows: i64,
+    pub lease_owner: String,
+    pub lease_seconds: i64,
+}
+
+impl Default for ExtractBatchConfig {
+    fn default() -> Self {
+        Self {
+            max_rows: 1_000,
+            lease_owner: "analytics-exporter".to_owned(),
+            lease_seconds: 300,
         }
     }
 }
@@ -95,15 +115,127 @@ pub enum ExportedFactRow {
     },
 }
 
+impl ExportedFactRow {
+    fn fact_identity(&self) -> (Uuid, i64) {
+        match self {
+            Self::PaymentIntent {
+                intent_id, version, ..
+            } => (*intent_id, *version),
+            Self::PaymentAttempt {
+                attempt_id,
+                version,
+                ..
+            } => (*attempt_id, *version),
+            Self::MoneyEvent { event_id, .. } => (*event_id, 1),
+            Self::Refund {
+                refund_id, version, ..
+            } => (*refund_id, *version),
+        }
+    }
+
+    fn canonical_line(&self) -> String {
+        match self {
+            Self::PaymentIntent {
+                intent_id,
+                order_id,
+                tenant_id,
+                mode,
+                status,
+                amount_minor,
+                currency,
+                refunded_minor,
+                reserved_refund_minor,
+                version,
+                updated_at,
+            } => format!(
+                "fact_payment_intent|{tenant_id}|{mode}|{intent_id}|{order_id}|{status}|{amount_minor}|{currency}|{refunded_minor}|{reserved_refund_minor}|{version}|{updated_at}"
+            ),
+            Self::PaymentAttempt {
+                attempt_id,
+                intent_id,
+                operation_id,
+                tenant_id,
+                mode,
+                rail,
+                provider_key,
+                account_ref,
+                status,
+                version,
+                updated_at,
+            } => format!(
+                "fact_payment_attempt|{tenant_id}|{mode}|{attempt_id}|{intent_id}|{operation_id}|{rail}|{provider_key}|{account_ref}|{status}|{version}|{updated_at}"
+            ),
+            Self::MoneyEvent {
+                event_id,
+                tenant_id,
+                mode,
+                kind,
+                intent_id,
+                operation_id,
+                provider_key,
+                account_ref,
+                amount_minor,
+                currency,
+                claimed_at,
+            } => format!(
+                "fact_money_event|{tenant_id}|{mode}|{event_id}|{kind}|{intent_id}|{operation_id}|{provider_key}|{account_ref}|{amount_minor}|{currency}|{claimed_at}"
+            ),
+            Self::Refund {
+                refund_id,
+                intent_id,
+                attempt_id,
+                operation_id,
+                tenant_id,
+                mode,
+                provider_key,
+                account_ref,
+                amount_minor,
+                currency,
+                status,
+                version,
+                updated_at,
+            } => format!(
+                "fact_refund|{tenant_id}|{mode}|{refund_id}|{intent_id}|{attempt_id}|{operation_id}|{provider_key}|{account_ref}|{amount_minor}|{currency}|{status}|{version}|{updated_at}"
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportedFactBatch {
     pub batch_id: Uuid,
     pub dataset: ExportDataset,
+    pub batch_seq: i64,
     pub row_count: i64,
     pub currency_sums: BTreeMap<String, i128>,
     pub currency_sums_json: String,
     pub checksum_sha256: String,
     pub rows: Vec<ExportedFactRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedFileReceiptInput {
+    pub batch_id: Uuid,
+    pub file_uri: String,
+    pub file_sha256: String,
+    pub file_size_bytes: i64,
+    pub row_count: i64,
+    pub currency_sums: BTreeMap<String, i128>,
+    pub canonical_rows_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedFileReceipt {
+    pub receipt_id: Uuid,
+    pub batch_id: Uuid,
+    pub dataset: String,
+    pub file_uri: String,
+    pub file_sha256: String,
+    pub file_size_bytes: i64,
+    pub row_count: i64,
+    pub currency_sums_json: String,
+    pub canonical_rows_sha256: String,
+    pub validated_at: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +245,8 @@ pub struct PublishedManifest {
     pub dataset: String,
     pub completeness: String,
     pub currency_sums_json: String,
+    pub file_uri: String,
+    pub file_sha256: String,
 }
 
 #[derive(Clone)]
@@ -125,221 +259,244 @@ impl AnalyticsExportRepository {
         Self { pool }
     }
 
-    /// Extracts committed facts strictly within the completeness watermark window
-    /// `(watermark_at, watermark_id) < (ts, id) <= (now() - safe_lag_seconds, max_uuid)`,
-    /// claims each `(fact_id, fact_version)` for deduplication, and stages a `VALIDATED` batch.
+    /// Discovers committed unexported facts using durable `app.export_event_claims`
+    /// (`NOT EXISTS`), claims disjoint `(fact_id, fact_version)` rows safely under
+    /// concurrency, and stages a bounded `STAGED` batch with canonical row checksums.
     pub async fn extract_and_stage_batch(
         &self,
         ctx: &TenantContext,
         dataset: ExportDataset,
-        safe_lag_seconds: i64,
+        cfg: &ExtractBatchConfig,
     ) -> Result<Option<ExportedFactBatch>, DbError> {
-        let dataset_name = dataset.as_str()?;
+        let dataset_str = dataset.as_str()?;
+        if cfg.max_rows <= 0 || cfg.max_rows > 10_000 {
+            return Err(DbError::InvalidState(
+                "max_rows must be between 1 and 10000".to_owned(),
+            ));
+        }
+        if cfg.lease_seconds <= 0 || cfg.lease_owner.trim().is_empty() {
+            return Err(DbError::InvalidState(
+                "lease_owner and positive lease_seconds are required".to_owned(),
+            ));
+        }
+
         let tenant_uuid = parse_uuid(&ctx.tenant_id().to_string())?;
+        let mode_str = ctx.mode().as_str();
         let mut tx = begin_scoped_tx(&self.pool, ctx).await?;
 
-        // Ensure checkpoint row exists
         sqlx::query(
             "INSERT INTO app.export_checkpoints (tenant_id, mode, dataset)
              VALUES ($1, $2::app.environment_mode, $3)
              ON CONFLICT (tenant_id, mode, dataset) DO NOTHING",
         )
         .bind(tenant_uuid)
-        .bind(ctx.mode().as_str())
-        .bind(dataset_name)
+        .bind(mode_str)
+        .bind(dataset_str)
         .execute(&mut *tx)
         .await?;
 
-        let cp_row = sqlx::query(
-            "SELECT watermark_at, watermark_id,
-                    (now() - ($4 * interval '1 second')) AS window_end_at
-             FROM app.export_checkpoints
-             WHERE tenant_id = $1 AND mode = $2::app.environment_mode AND dataset = $3
-             FOR UPDATE",
+        let candidates = match dataset {
+            ExportDataset::FactPaymentIntent => {
+                fetch_unexported_payment_intents(&mut tx, tenant_uuid, mode_str, cfg.max_rows)
+                    .await?
+            }
+            ExportDataset::FactPaymentAttempt => {
+                fetch_unexported_payment_attempts(&mut tx, tenant_uuid, mode_str, cfg.max_rows)
+                    .await?
+            }
+            ExportDataset::FactMoneyEvent => {
+                fetch_unexported_money_events(&mut tx, tenant_uuid, mode_str, cfg.max_rows).await?
+            }
+            ExportDataset::FactRefund => {
+                fetch_unexported_refunds(&mut tx, tenant_uuid, mode_str, cfg.max_rows).await?
+            }
+            ExportDataset::FactSettlement | ExportDataset::FactReconCase => {
+                return Err(DbError::InvalidState(
+                    "dataset gated: settlement and reconciliation tables are unavailable"
+                        .to_owned(),
+                ));
+            }
+        };
+
+        if candidates.is_empty() {
+            tx.commit().await?;
+            return Ok(None);
+        }
+
+        let max_ts = candidates
+            .iter()
+            .map(|r| r.0.as_str())
+            .max()
+            .unwrap_or("1970-01-01T00:00:00Z")
+            .to_owned();
+        let min_ts = candidates
+            .iter()
+            .map(|r| r.0.as_str())
+            .min()
+            .unwrap_or("1970-01-01T00:00:00Z")
+            .to_owned();
+        let min_id = candidates
+            .iter()
+            .map(|r| r.1)
+            .min()
+            .unwrap_or_else(Uuid::nil);
+        let max_id = candidates
+            .iter()
+            .map(|r| r.1)
+            .max()
+            .unwrap_or_else(Uuid::nil);
+
+        let next_seq: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(batch_seq), 0) + 1
+             FROM app.export_batches
+             WHERE tenant_id = $1 AND mode = $2::app.environment_mode AND dataset = $3",
         )
         .bind(tenant_uuid)
-        .bind(ctx.mode().as_str())
-        .bind(dataset_name)
-        .bind(safe_lag_seconds.max(0))
+        .bind(mode_str)
+        .bind(dataset_str)
         .fetch_one(&mut *tx)
         .await?;
 
-        let wm_id: Uuid = cp_row.try_get("watermark_id")?;
-
-        let (rows, fact_keys, last_ts_id) = match dataset {
-            ExportDataset::FactPaymentIntent => {
-                extract_payment_intents(
-                    &mut tx,
-                    tenant_uuid,
-                    ctx.mode().as_str(),
-                    dataset_name,
-                    wm_id,
-                    safe_lag_seconds,
-                )
-                .await?
-            }
-            ExportDataset::FactPaymentAttempt => {
-                extract_payment_attempts(
-                    &mut tx,
-                    tenant_uuid,
-                    ctx.mode().as_str(),
-                    dataset_name,
-                    wm_id,
-                    safe_lag_seconds,
-                )
-                .await?
-            }
-            ExportDataset::FactMoneyEvent => {
-                extract_money_events(
-                    &mut tx,
-                    tenant_uuid,
-                    ctx.mode().as_str(),
-                    dataset_name,
-                    wm_id,
-                    safe_lag_seconds,
-                )
-                .await?
-            }
-            ExportDataset::FactRefund => {
-                extract_refunds(
-                    &mut tx,
-                    tenant_uuid,
-                    ctx.mode().as_str(),
-                    dataset_name,
-                    wm_id,
-                    safe_lag_seconds,
-                )
-                .await?
-            }
-            ExportDataset::FactSettlement | ExportDataset::FactReconCase => {
-                return Err(DbError::InvalidState("dataset gated".to_owned()));
-            }
-        };
-
-        if rows.is_empty() {
-            tx.commit().await?;
-            return Ok(None);
-        }
-
-        let Some((end_at_str, end_id)) = last_ts_id else {
-            tx.commit().await?;
-            return Ok(None);
-        };
-
-        let mut currency_sums: BTreeMap<String, i128> = BTreeMap::new();
-        let mut digest_input = String::new();
-        for row in &rows {
-            match row {
-                ExportedFactRow::PaymentIntent {
-                    intent_id,
-                    amount_minor,
-                    currency,
-                    version,
-                    ..
-                } => {
-                    let entry = currency_sums.entry(currency.clone()).or_insert(0);
-                    *entry = entry
-                        .checked_add(i128::from(*amount_minor))
-                        .ok_or_else(|| DbError::InvalidState("currency sum overflow".to_owned()))?;
-                    digest_input
-                        .push_str(&format!("{intent_id}:{version}:{amount_minor}:{currency}|"));
-                }
-                ExportedFactRow::PaymentAttempt {
-                    attempt_id,
-                    version,
-                    status,
-                    ..
-                } => {
-                    digest_input.push_str(&format!("{attempt_id}:{version}:{status}|"));
-                }
-                ExportedFactRow::MoneyEvent {
-                    event_id,
-                    kind,
-                    amount_minor,
-                    currency,
-                    ..
-                } => {
-                    let entry = currency_sums.entry(currency.clone()).or_insert(0);
-                    let signed = if kind == "REFUND_SUCCEEDED" {
-                        -i128::from(*amount_minor)
-                    } else {
-                        i128::from(*amount_minor)
-                    };
-                    *entry = entry
-                        .checked_add(signed)
-                        .ok_or_else(|| DbError::InvalidState("currency sum overflow".to_owned()))?;
-                    digest_input.push_str(&format!("{event_id}:{kind}:{amount_minor}:{currency}|"));
-                }
-                ExportedFactRow::Refund {
-                    refund_id,
-                    amount_minor,
-                    currency,
-                    version,
-                    status,
-                    ..
-                } => {
-                    let entry = currency_sums.entry(currency.clone()).or_insert(0);
-                    *entry = entry
-                        .checked_add(i128::from(*amount_minor))
-                        .ok_or_else(|| DbError::InvalidState("currency sum overflow".to_owned()))?;
-                    digest_input.push_str(&format!(
-                        "{refund_id}:{version}:{status}:{amount_minor}:{currency}|"
-                    ));
-                }
-            }
-        }
-
-        let currency_sums_json = format_currency_sums_json(&currency_sums);
-        let checksum_sha256: String = sqlx::query_scalar("SELECT encode(sha256($1::bytea), 'hex')")
-            .bind(digest_input.as_bytes())
-            .fetch_one(&mut *tx)
-            .await?;
-        let row_count = i64::try_from(rows.len())
-            .map_err(|_| DbError::InvalidState("row count overflow".to_owned()))?;
-
         let batch_id: Uuid = sqlx::query_scalar(
-            "INSERT INTO app.export_batches
-               (tenant_id, mode, dataset, window_start_at, window_start_id,
-                window_end_at, window_end_id, status, row_count, currency_sums_json, checksum_sha256)
-             SELECT $1, $2::app.environment_mode, $3, cp.watermark_at, cp.watermark_id,
-                    $4::timestamptz, $5, 'VALIDATED', $6, $7, $8
-             FROM app.export_checkpoints cp
-             WHERE cp.tenant_id = $1 AND cp.mode = $2::app.environment_mode AND cp.dataset = $3
+            "INSERT INTO app.export_batches (
+               tenant_id, mode, dataset,
+               window_start_at, window_start_id,
+               window_end_at, window_end_id,
+               status, lease_owner, lease_expires_at, batch_seq
+             )
+             VALUES (
+               $1, $2::app.environment_mode, $3,
+               $4::timestamptz, $5, $6::timestamptz, $7,
+               'CLAIMED', $8, now() + make_interval(secs => $9::int), $10
+             )
              RETURNING id",
         )
         .bind(tenant_uuid)
-        .bind(ctx.mode().as_str())
-        .bind(dataset_name)
-        .bind(&end_at_str)
-        .bind(end_id)
-        .bind(row_count)
-        .bind(&currency_sums_json)
-        .bind(&checksum_sha256)
+        .bind(mode_str)
+        .bind(dataset_str)
+        .bind(&min_ts)
+        .bind(min_id)
+        .bind(&max_ts)
+        .bind(max_id)
+        .bind(&cfg.lease_owner)
+        .bind(cfg.lease_seconds as i32)
+        .bind(next_seq)
         .fetch_one(&mut *tx)
         .await?;
 
-        // Claim all exported (fact_id, fact_version) keys for deduplication
-        for (fact_id, fact_version) in fact_keys {
-            sqlx::query(
-                "INSERT INTO app.export_event_claims
-                   (tenant_id, mode, dataset, fact_id, fact_version, batch_id)
+        let mut claimed_keys = HashSet::new();
+        for (_, fact_id, fact_version, _) in &candidates {
+            let claimed: Option<Uuid> = sqlx::query_scalar(
+                "INSERT INTO app.export_event_claims (
+                   tenant_id, mode, dataset, fact_id, fact_version, batch_id
+                 )
                  VALUES ($1, $2::app.environment_mode, $3, $4, $5, $6)
-                 ON CONFLICT (tenant_id, mode, dataset, fact_id, fact_version) DO NOTHING",
+                 ON CONFLICT (tenant_id, mode, dataset, fact_id, fact_version) DO NOTHING
+                 RETURNING fact_id",
             )
             .bind(tenant_uuid)
-            .bind(ctx.mode().as_str())
-            .bind(dataset_name)
+            .bind(mode_str)
+            .bind(dataset_str)
             .bind(fact_id)
             .bind(fact_version)
             .bind(batch_id)
-            .execute(&mut *tx)
+            .fetch_optional(&mut *tx)
             .await?;
+
+            if claimed.is_some() {
+                claimed_keys.insert((*fact_id, *fact_version));
+            }
         }
 
+        let mut rows: Vec<ExportedFactRow> = candidates
+            .into_iter()
+            .filter_map(|(_, fid, fver, row)| {
+                if claimed_keys.contains(&(fid, fver)) {
+                    Some(row)
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        if rows.is_empty() {
+            sqlx::query(
+                "UPDATE app.export_batches SET status = 'FAILED'
+                 WHERE id = $1 AND tenant_id = $2 AND mode = $3::app.environment_mode",
+            )
+            .bind(batch_id)
+            .bind(tenant_uuid)
+            .bind(mode_str)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return Ok(None);
+        }
+
+        rows.sort_by_key(ExportedFactRow::fact_identity);
+
+        let mut currency_sums: BTreeMap<String, i128> = BTreeMap::new();
+        let mut canonical_payload = String::new();
+        for row in &rows {
+            match row {
+                ExportedFactRow::PaymentIntent {
+                    amount_minor,
+                    currency,
+                    ..
+                }
+                | ExportedFactRow::MoneyEvent {
+                    amount_minor,
+                    currency,
+                    ..
+                }
+                | ExportedFactRow::Refund {
+                    amount_minor,
+                    currency,
+                    ..
+                } => {
+                    let entry = currency_sums.entry(currency.clone()).or_insert(0);
+                    *entry = entry
+                        .checked_add(i128::from(*amount_minor))
+                        .ok_or_else(|| DbError::InvalidState("currency sum overflow".to_owned()))?;
+                }
+                ExportedFactRow::PaymentAttempt { .. } => {}
+            }
+            let _ = writeln!(canonical_payload, "{}", row.canonical_line());
+        }
+
+        let currency_sums_json = serialize_currency_sums(&currency_sums);
+        let row_count = i64::try_from(rows.len())
+            .map_err(|_| DbError::InvalidState("row count overflow".to_owned()))?;
+
+        let checksum_sha256: String =
+            sqlx::query_scalar("SELECT encode(sha256(convert_to($1, 'UTF8')), 'hex')")
+                .bind(&canonical_payload)
+                .fetch_one(&mut *tx)
+                .await?;
+
+        sqlx::query(
+            "UPDATE app.export_batches
+             SET status = 'STAGED',
+                 row_count = $1,
+                 currency_sums_json = $2,
+                 checksum_sha256 = $3
+             WHERE id = $4 AND tenant_id = $5 AND mode = $6::app.environment_mode",
+        )
+        .bind(row_count)
+        .bind(&currency_sums_json)
+        .bind(&checksum_sha256)
+        .bind(batch_id)
+        .bind(tenant_uuid)
+        .bind(mode_str)
+        .execute(&mut *tx)
+        .await?;
+
         tx.commit().await?;
+
         Ok(Some(ExportedFactBatch {
             batch_id,
             dataset,
+            batch_seq: next_seq,
             row_count,
             currency_sums,
             currency_sums_json,
@@ -348,401 +505,656 @@ impl AnalyticsExportRepository {
         }))
     }
 
-    /// Publishes an immutable manifest for a validated batch and advances the completeness
-    /// checkpoint ONLY AFTER the manifest is durable.
+    /// Records a durable validated file receipt after Parquet/Arrow staging verifies row counts,
+    /// exact monetary totals, and canonical row checksums. Required before manifest publication.
+    pub async fn record_validated_file_receipt(
+        &self,
+        ctx: &TenantContext,
+        input: &ValidatedFileReceiptInput,
+    ) -> Result<ValidatedFileReceipt, DbError> {
+        let tenant_uuid = parse_uuid(&ctx.tenant_id().to_string())?;
+        let mode_str = ctx.mode().as_str();
+        if input.file_uri.trim().is_empty()
+            || input.file_sha256.len() != 64
+            || input.canonical_rows_sha256.len() != 64
+            || input.file_size_bytes < 0
+        {
+            return Err(DbError::InvalidState(
+                "invalid file receipt metadata".to_owned(),
+            ));
+        }
+        let expected_sums_json = serialize_currency_sums(&input.currency_sums);
+
+        let mut tx = begin_scoped_tx(&self.pool, ctx).await?;
+
+        let batch = sqlx::query(
+            "SELECT dataset, status, row_count, currency_sums_json, checksum_sha256
+             FROM app.export_batches
+             WHERE id = $1 AND tenant_id = $2 AND mode = $3::app.environment_mode
+             FOR UPDATE",
+        )
+        .bind(input.batch_id)
+        .bind(tenant_uuid)
+        .bind(mode_str)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| DbError::InvalidState("export batch not found".to_owned()))?;
+
+        let dataset: String = batch.get("dataset");
+        let status: String = batch.get("status");
+        let batch_rows: i64 = batch.get("row_count");
+        let batch_sums: String = batch.get("currency_sums_json");
+        let batch_checksum: String = batch.get("checksum_sha256");
+
+        if status == "VALIDATED" || status == "PUBLISHED" {
+            let existing = sqlx::query(
+                "SELECT id, file_uri, file_sha256, file_size_bytes, row_count,
+                        currency_sums_json, canonical_rows_sha256, validated_at::text
+                 FROM app.export_file_receipts
+                 WHERE batch_id = $1 AND tenant_id = $2 AND mode = $3::app.environment_mode",
+            )
+            .bind(input.batch_id)
+            .bind(tenant_uuid)
+            .bind(mode_str)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| {
+                DbError::InvalidState("batch marked validated without file receipt".to_owned())
+            })?;
+
+            let existing_file_sha: String = existing.get("file_sha256");
+            let existing_canonical: String = existing.get("canonical_rows_sha256");
+            let existing_rows: i64 = existing.get("row_count");
+            if existing_file_sha != input.file_sha256
+                || existing_canonical != input.canonical_rows_sha256
+                || existing_rows != input.row_count
+            {
+                return Err(DbError::InvalidState(
+                    "conflicting file receipt for already validated batch".to_owned(),
+                ));
+            }
+            tx.commit().await?;
+            return Ok(ValidatedFileReceipt {
+                receipt_id: existing.get("id"),
+                batch_id: input.batch_id,
+                dataset,
+                file_uri: existing.get("file_uri"),
+                file_sha256: existing_file_sha,
+                file_size_bytes: existing.get("file_size_bytes"),
+                row_count: existing_rows,
+                currency_sums_json: existing.get("currency_sums_json"),
+                canonical_rows_sha256: existing_canonical,
+                validated_at: existing.get("validated_at"),
+            });
+        }
+
+        if status != "STAGED" {
+            return Err(DbError::InvalidState(format!(
+                "cannot record file receipt for batch in status {status}"
+            )));
+        }
+
+        if input.row_count != batch_rows
+            || expected_sums_json != batch_sums
+            || input.canonical_rows_sha256 != batch_checksum
+        {
+            return Err(DbError::InvalidState(
+                "file receipt validation failed: row count, currency sums, or canonical checksum mismatch".to_owned(),
+            ));
+        }
+
+        let rec = sqlx::query(
+            "INSERT INTO app.export_file_receipts (
+               tenant_id, mode, batch_id, dataset, file_uri, file_sha256,
+               file_size_bytes, row_count, currency_sums_json, canonical_rows_sha256
+             )
+             VALUES ($1, $2::app.environment_mode, $3, $4, $5, $6, $7, $8, $9, $10)
+             RETURNING id, validated_at::text",
+        )
+        .bind(tenant_uuid)
+        .bind(mode_str)
+        .bind(input.batch_id)
+        .bind(&dataset)
+        .bind(&input.file_uri)
+        .bind(&input.file_sha256)
+        .bind(input.file_size_bytes)
+        .bind(input.row_count)
+        .bind(&expected_sums_json)
+        .bind(&input.canonical_rows_sha256)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "UPDATE app.export_batches SET status = 'VALIDATED'
+             WHERE id = $1 AND tenant_id = $2 AND mode = $3::app.environment_mode",
+        )
+        .bind(input.batch_id)
+        .bind(tenant_uuid)
+        .bind(mode_str)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+
+        Ok(ValidatedFileReceipt {
+            receipt_id: rec.get("id"),
+            batch_id: input.batch_id,
+            dataset,
+            file_uri: input.file_uri.clone(),
+            file_sha256: input.file_sha256.clone(),
+            file_size_bytes: input.file_size_bytes,
+            row_count: input.row_count,
+            currency_sums_json: expected_sums_json,
+            canonical_rows_sha256: input.canonical_rows_sha256.clone(),
+            validated_at: rec.get("validated_at"),
+        })
+    }
+
+    /// Publishes an immutable manifest ONLY if a durable validated file receipt exists,
+    /// then advances the dataset checkpoint monotonically. Idempotent on retry.
     pub async fn publish_export_manifest(
         &self,
         ctx: &TenantContext,
         batch_id: Uuid,
     ) -> Result<PublishedManifest, DbError> {
         let tenant_uuid = parse_uuid(&ctx.tenant_id().to_string())?;
+        let mode_str = ctx.mode().as_str();
         let mut tx = begin_scoped_tx(&self.pool, ctx).await?;
 
-        let b_row = sqlx::query(
-            "SELECT dataset, status, row_count, currency_sums_json, checksum_sha256,
-                    window_end_at, window_end_id
+        let batch = sqlx::query(
+            "SELECT dataset, status, window_end_at::text AS window_end_at, window_end_id,
+                    row_count, currency_sums_json, checksum_sha256, batch_seq
              FROM app.export_batches
-             WHERE id = $1
+             WHERE id = $1 AND tenant_id = $2 AND mode = $3::app.environment_mode
              FOR UPDATE",
         )
         .bind(batch_id)
+        .bind(tenant_uuid)
+        .bind(mode_str)
         .fetch_optional(&mut *tx)
         .await?
-        .ok_or(DbError::NotFound)?;
+        .ok_or_else(|| DbError::InvalidState("export batch not found".to_owned()))?;
 
-        let status: String = b_row.try_get("status")?;
+        let dataset: String = batch.get("dataset");
+        let status: String = batch.get("status");
+        let window_end_at: String = batch.get("window_end_at");
+        let window_end_id: Uuid = batch.get("window_end_id");
+        let row_count: i64 = batch.get("row_count");
+        let currency_sums_json: String = batch.get("currency_sums_json");
+        let checksum_sha256: String = batch.get("checksum_sha256");
+        let batch_seq: i64 = batch.get("batch_seq");
+
+        let receipt = sqlx::query(
+            "SELECT file_uri, file_sha256, row_count, currency_sums_json, canonical_rows_sha256
+             FROM app.export_file_receipts
+             WHERE batch_id = $1 AND tenant_id = $2 AND mode = $3::app.environment_mode",
+        )
+        .bind(batch_id)
+        .bind(tenant_uuid)
+        .bind(mode_str)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| {
+            DbError::InvalidState("validated file receipt required before publication".to_owned())
+        })?;
+
+        let file_uri: String = receipt.get("file_uri");
+        let file_sha256: String = receipt.get("file_sha256");
+        let receipt_rows: i64 = receipt.get("row_count");
+        let receipt_sums: String = receipt.get("currency_sums_json");
+        let receipt_checksum: String = receipt.get("canonical_rows_sha256");
+
+        if receipt_rows != row_count
+            || receipt_sums != currency_sums_json
+            || receipt_checksum != checksum_sha256
+        {
+            return Err(DbError::InvalidState(
+                "file receipt does not match export batch".to_owned(),
+            ));
+        }
+
+        if status == "PUBLISHED" {
+            let existing = sqlx::query(
+                "SELECT id, schema_version, published_at::text, completeness
+                 FROM app.export_manifests
+                 WHERE batch_id = $1 AND tenant_id = $2 AND mode = $3::app.environment_mode",
+            )
+            .bind(batch_id)
+            .bind(tenant_uuid)
+            .bind(mode_str)
+            .fetch_one(&mut *tx)
+            .await?;
+
+            tx.commit().await?;
+            return Ok(PublishedManifest {
+                manifest: ExportManifestDto {
+                    manifest_id: existing.get::<Uuid, _>("id").to_string(),
+                    tenant_id: ctx.tenant_id().to_string(),
+                    mode: ctx.mode().into(),
+                    schema_version: existing.get("schema_version"),
+                    exported_at: existing.get("published_at"),
+                    row_count: u64::try_from(row_count).unwrap_or(0),
+                    sha256: file_sha256,
+                },
+                batch_id,
+                dataset,
+                completeness: existing.get("completeness"),
+                currency_sums_json,
+                file_uri,
+                file_sha256: receipt.get("file_sha256"),
+            });
+        }
+
         if status != "VALIDATED" {
             return Err(DbError::InvalidState(format!(
-                "batch {batch_id} must be VALIDATED before manifest publish, found {status}"
+                "batch must be VALIDATED before publishing, found {status}"
             )));
         }
-        let dataset: String = b_row.try_get("dataset")?;
-        let row_count: i64 = b_row.try_get("row_count")?;
-        let currency_sums_json: String = b_row.try_get("currency_sums_json")?;
-        let sha256: String = b_row.try_get("checksum_sha256")?;
-        let end_id: Uuid = b_row.try_get("window_end_id")?;
 
-        let m_row = sqlx::query(
-            "INSERT INTO app.export_manifests
-               (tenant_id, mode, dataset, batch_id, schema_version, as_of, completeness,
-                row_count, currency_sums_json, sha256)
-             SELECT $1, $2::app.environment_mode, $3, $4, '1', b.window_end_at, 'COMPLETE',
-                    $5, $6, $7
-             FROM app.export_batches b
-             WHERE b.id = $4
-             RETURNING id, to_char(published_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS published_at",
+        // Revision-aware guard: ensure no higher fact_version for any claim in this batch was already published.
+        let stale_conflict: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+               SELECT 1
+               FROM app.export_event_claims mine
+               JOIN app.export_event_claims newer
+                 ON newer.tenant_id = mine.tenant_id
+                AND newer.mode = mine.mode
+                AND newer.dataset = mine.dataset
+                AND newer.fact_id = mine.fact_id
+                AND newer.fact_version > mine.fact_version
+               JOIN app.export_batches b
+                 ON b.id = newer.batch_id
+                AND b.tenant_id = newer.tenant_id
+                AND b.mode = newer.mode
+               WHERE mine.batch_id = $1
+                 AND mine.tenant_id = $2
+                 AND mine.mode = $3::app.environment_mode
+                 AND b.status = 'PUBLISHED'
+             )",
         )
-        .bind(tenant_uuid)
-        .bind(ctx.mode().as_str())
-        .bind(&dataset)
         .bind(batch_id)
-        .bind(row_count)
-        .bind(&currency_sums_json)
-        .bind(&sha256)
+        .bind(tenant_uuid)
+        .bind(mode_str)
         .fetch_one(&mut *tx)
         .await?;
 
-        let manifest_id: Uuid = m_row.try_get("id")?;
-        let exported_at: String = m_row.try_get("published_at")?;
+        if stale_conflict {
+            return Err(DbError::InvalidState(
+                "stale revision conflict: newer fact version already published".to_owned(),
+            ));
+        }
 
-        sqlx::query(
-            "UPDATE app.export_batches SET status = 'PUBLISHED', manifest_id = $1 WHERE id = $2",
+        let manifest_row = sqlx::query(
+            "INSERT INTO app.export_manifests (
+               tenant_id, mode, dataset, batch_id, schema_version, as_of,
+               completeness, row_count, currency_sums_json, sha256
+             )
+             VALUES ($1, $2::app.environment_mode, $3, $4, '1', $5::timestamptz, 'COMPLETE', $6, $7, $8)
+             RETURNING id, published_at::text",
         )
-        .bind(manifest_id)
+        .bind(tenant_uuid)
+        .bind(mode_str)
+        .bind(&dataset)
         .bind(batch_id)
-        .execute(&mut *tx)
+        .bind(&window_end_at)
+        .bind(row_count)
+        .bind(&currency_sums_json)
+        .bind(&file_sha256)
+        .fetch_one(&mut *tx)
         .await?;
 
+        let manifest_id: Uuid = manifest_row.get("id");
+        let published_at: String = manifest_row.get("published_at");
+
         sqlx::query(
-            "UPDATE app.export_checkpoints cp
-             SET watermark_at = b.window_end_at,
-                 watermark_id = $1,
-                 last_manifest_id = $2
-             FROM app.export_batches b
-             WHERE b.id = $3
-               AND cp.tenant_id = $4
-               AND cp.mode = $5::app.environment_mode
-               AND cp.dataset = $6",
+            "UPDATE app.export_batches
+             SET status = 'PUBLISHED', manifest_id = $1
+             WHERE id = $2 AND tenant_id = $3 AND mode = $4::app.environment_mode",
         )
-        .bind(end_id)
         .bind(manifest_id)
         .bind(batch_id)
         .bind(tenant_uuid)
-        .bind(ctx.mode().as_str())
+        .bind(mode_str)
+        .execute(&mut *tx)
+        .await?;
+
+        // Advance checkpoint monotonically only after manifest is durable.
+        sqlx::query(
+            "UPDATE app.export_checkpoints
+             SET watermark_at = GREATEST(watermark_at, $1::timestamptz),
+                 watermark_id = CASE
+                   WHEN $1::timestamptz > watermark_at THEN $2
+                   WHEN $1::timestamptz = watermark_at AND $2 > watermark_id THEN $2
+                   ELSE watermark_id
+                 END,
+                 last_manifest_id = $3,
+                 last_published_seq = GREATEST(last_published_seq + 1, $4),
+                 published_batch_count = published_batch_count + 1
+             WHERE tenant_id = $5 AND mode = $6::app.environment_mode AND dataset = $7",
+        )
+        .bind(&window_end_at)
+        .bind(window_end_id)
+        .bind(manifest_id)
+        .bind(batch_seq)
+        .bind(tenant_uuid)
+        .bind(mode_str)
         .bind(&dataset)
         .execute(&mut *tx)
         .await?;
 
         tx.commit().await?;
+
         Ok(PublishedManifest {
             manifest: ExportManifestDto {
                 manifest_id: manifest_id.to_string(),
-                tenant_id: tenant_uuid.to_string(),
-                mode: contracts::ModeDto::from(ctx.mode()),
+                tenant_id: ctx.tenant_id().to_string(),
+                mode: ctx.mode().into(),
                 schema_version: "1".to_owned(),
-                exported_at,
+                exported_at: published_at,
                 row_count: u64::try_from(row_count).unwrap_or(0),
-                sha256,
+                sha256: file_sha256.clone(),
             },
             batch_id,
             dataset,
             completeness: "COMPLETE".to_owned(),
             currency_sums_json,
+            file_uri,
+            file_sha256,
         })
     }
 
-    /// Crash-safe recovery: rolls back/marks `FAILED` any unpublished (`STAGED` / `VALIDATED`)
-    /// batches and deletes their unclaimed/unpublished `export_event_claims` so the next
-    /// incremental export cleanly re-extracts from the durable checkpoint watermark.
+    /// Crash recovery for interrupted `CLAIMED`/`STAGED` batches that lack a validated
+    /// file receipt. Releases their event claims so committed rows can be re-extracted.
     pub async fn recover_interrupted_exports(
         &self,
         ctx: &TenantContext,
         dataset: ExportDataset,
     ) -> Result<u64, DbError> {
-        let dataset_name = dataset.as_str()?;
+        let dataset_str = dataset.as_str()?;
+        let tenant_uuid = parse_uuid(&ctx.tenant_id().to_string())?;
+        let mode_str = ctx.mode().as_str();
         let mut tx = begin_scoped_tx(&self.pool, ctx).await?;
 
-        let failed_batches = sqlx::query(
-            "UPDATE app.export_batches
-             SET status = 'FAILED'
-             WHERE dataset = $1 AND status IN ('STAGED', 'VALIDATED')
-             RETURNING id",
+        let interrupted: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM app.export_batches
+             WHERE tenant_id = $1 AND mode = $2::app.environment_mode AND dataset = $3
+               AND status IN ('CLAIMED', 'STAGED')
+             FOR UPDATE",
         )
-        .bind(dataset_name)
+        .bind(tenant_uuid)
+        .bind(mode_str)
+        .bind(dataset_str)
         .fetch_all(&mut *tx)
         .await?;
 
-        let count = u64::try_from(failed_batches.len()).unwrap_or(0);
+        let count = u64::try_from(interrupted.len()).unwrap_or(0);
+        for batch_id in interrupted {
+            sqlx::query(
+                "DELETE FROM app.export_event_claims
+                 WHERE batch_id = $1 AND tenant_id = $2 AND mode = $3::app.environment_mode",
+            )
+            .bind(batch_id)
+            .bind(tenant_uuid)
+            .bind(mode_str)
+            .execute(&mut *tx)
+            .await?;
+
+            sqlx::query(
+                "UPDATE app.export_batches SET status = 'FAILED'
+                 WHERE id = $1 AND tenant_id = $2 AND mode = $3::app.environment_mode",
+            )
+            .bind(batch_id)
+            .bind(tenant_uuid)
+            .bind(mode_str)
+            .execute(&mut *tx)
+            .await?;
+        }
+
         tx.commit().await?;
         Ok(count)
     }
 }
 
-fn format_currency_sums_json(sums: &BTreeMap<String, i128>) -> String {
-    let parts: Vec<String> = sums
-        .iter()
-        .map(|(k, v)| format!("\"{k}\":\"{v}\""))
-        .collect();
-    format!("{{{}}}", parts.join(","))
-}
+type FactCandidate = (String, Uuid, i64, ExportedFactRow);
 
-type ExtractOut = (
-    Vec<ExportedFactRow>,
-    Vec<(Uuid, i64)>,
-    Option<(String, Uuid)>,
-);
-
-async fn extract_payment_intents(
+async fn fetch_unexported_payment_intents(
     tx: &mut Transaction<'_, Postgres>,
-    tenant_uuid: Uuid,
+    tenant_id: Uuid,
     mode: &str,
-    dataset_name: &str,
-    _wm_id: Uuid,
-    safe_lag_seconds: i64,
-) -> Result<ExtractOut, DbError> {
-    let sql_rows = sqlx::query(
-        "SELECT i.id, i.order_id, i.tenant_id, i.mode::text AS mode, i.status,
-                i.amount_minor, i.currency::text AS currency, i.refunded_minor,
-                i.reserved_refund_minor, i.version,
-                to_char(i.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS updated_iso
-         FROM app.payment_intents i
-         JOIN app.export_checkpoints cp
-           ON cp.tenant_id = $1 AND cp.mode = $2::app.environment_mode AND cp.dataset = $3
-         WHERE (i.updated_at, i.id) > (cp.watermark_at, cp.watermark_id)
-           AND i.updated_at <= now() - ($4 * interval '1 second')
+    limit: i64,
+) -> Result<Vec<FactCandidate>, DbError> {
+    let rows = sqlx::query(
+        "SELECT pi.id, pi.order_id, pi.tenant_id, pi.mode::text AS mode, pi.status::text AS status,
+                pi.amount_minor, pi.currency::text AS currency, pi.refunded_minor,
+                pi.reserved_refund_minor, pi.version, pi.updated_at::text AS updated_at
+         FROM app.payment_intents pi
+         WHERE pi.tenant_id = $1 AND pi.mode = $2::app.environment_mode
            AND NOT EXISTS (
-               SELECT 1 FROM app.export_event_claims c
-               JOIN app.export_batches b ON b.id = c.batch_id
-               WHERE c.tenant_id = i.tenant_id AND c.mode = i.mode AND c.dataset = $3
-                 AND c.fact_id = i.id AND c.fact_version = i.version
-                 AND b.status = 'PUBLISHED'
+             SELECT 1 FROM app.export_event_claims c
+             WHERE c.tenant_id = pi.tenant_id
+               AND c.mode = pi.mode
+               AND c.dataset = 'fact_payment_intent'
+               AND c.fact_id = pi.id
+               AND c.fact_version >= pi.version
            )
-         ORDER BY i.updated_at ASC, i.id ASC",
+         ORDER BY pi.updated_at ASC, pi.id ASC
+         LIMIT $3",
     )
-    .bind(tenant_uuid)
+    .bind(tenant_id)
     .bind(mode)
-    .bind(dataset_name)
-    .bind(safe_lag_seconds.max(0))
+    .bind(limit)
     .fetch_all(&mut **tx)
     .await?;
 
-    let mut out = Vec::with_capacity(sql_rows.len());
-    let mut keys = Vec::with_capacity(sql_rows.len());
-    let mut last = None;
-    for r in sql_rows {
-        let id: Uuid = r.try_get("id")?;
-        let version: i64 = r.try_get("version")?;
-        let updated_iso: String = r.try_get("updated_iso")?;
-        last = Some((updated_iso.clone(), id));
-        keys.push((id, version));
-        out.push(ExportedFactRow::PaymentIntent {
-            intent_id: id,
-            order_id: r.try_get("order_id")?,
-            tenant_id: r.try_get("tenant_id")?,
-            mode: r.try_get("mode")?,
-            status: r.try_get("status")?,
-            amount_minor: r.try_get("amount_minor")?,
-            currency: r.try_get::<String, _>("currency")?.trim().to_owned(),
-            refunded_minor: r.try_get("refunded_minor")?,
-            reserved_refund_minor: r.try_get("reserved_refund_minor")?,
-            version,
-            updated_at: updated_iso,
-        });
-    }
-    Ok((out, keys, last))
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let id: Uuid = r.get("id");
+            let version: i64 = r.get("version");
+            let updated_at: String = r.get("updated_at");
+            (
+                updated_at.clone(),
+                id,
+                version,
+                ExportedFactRow::PaymentIntent {
+                    intent_id: id,
+                    order_id: r.get("order_id"),
+                    tenant_id: r.get("tenant_id"),
+                    mode: r.get("mode"),
+                    status: r.get("status"),
+                    amount_minor: r.get("amount_minor"),
+                    currency: r.get("currency"),
+                    refunded_minor: r.get("refunded_minor"),
+                    reserved_refund_minor: r.get("reserved_refund_minor"),
+                    version,
+                    updated_at,
+                },
+            )
+        })
+        .collect())
 }
 
-async fn extract_payment_attempts(
+async fn fetch_unexported_payment_attempts(
     tx: &mut Transaction<'_, Postgres>,
-    tenant_uuid: Uuid,
+    tenant_id: Uuid,
     mode: &str,
-    dataset_name: &str,
-    _wm_id: Uuid,
-    safe_lag_seconds: i64,
-) -> Result<ExtractOut, DbError> {
-    let sql_rows = sqlx::query(
-        "SELECT a.id, a.intent_id, a.operation_id, a.tenant_id, a.mode::text AS mode,
-                a.rail, a.provider_key, COALESCE(rs.selected_account_ref, 'acct_01') AS account_ref,
-                a.status, a.version,
-                to_char(a.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS updated_iso
-         FROM app.payment_attempts a
-         LEFT JOIN app.attempt_route_snapshots rs ON rs.attempt_id = a.id
-         JOIN app.export_checkpoints cp
-           ON cp.tenant_id = $1 AND cp.mode = $2::app.environment_mode AND cp.dataset = $3
-         WHERE (a.updated_at, a.id) > (cp.watermark_at, cp.watermark_id)
-           AND a.updated_at <= now() - ($4 * interval '1 second')
+    limit: i64,
+) -> Result<Vec<FactCandidate>, DbError> {
+    let rows = sqlx::query(
+        "SELECT pa.id, pa.intent_id, pa.operation_id, pa.tenant_id, pa.mode::text AS mode,
+                pa.rail, pa.provider_key, pa.account_ref, pa.status::text AS status,
+                pa.version, pa.updated_at::text AS updated_at
+         FROM app.payment_attempts pa
+         WHERE pa.tenant_id = $1 AND pa.mode = $2::app.environment_mode
            AND NOT EXISTS (
-               SELECT 1 FROM app.export_event_claims c
-               JOIN app.export_batches b ON b.id = c.batch_id
-               WHERE c.tenant_id = a.tenant_id AND c.mode = a.mode AND c.dataset = $3
-                 AND c.fact_id = a.id AND c.fact_version = a.version
-                 AND b.status = 'PUBLISHED'
+             SELECT 1 FROM app.export_event_claims c
+             WHERE c.tenant_id = pa.tenant_id
+               AND c.mode = pa.mode
+               AND c.dataset = 'fact_payment_attempt'
+               AND c.fact_id = pa.id
+               AND c.fact_version >= pa.version
            )
-         ORDER BY a.updated_at ASC, a.id ASC",
+         ORDER BY pa.updated_at ASC, pa.id ASC
+         LIMIT $3",
     )
-    .bind(tenant_uuid)
+    .bind(tenant_id)
     .bind(mode)
-    .bind(dataset_name)
-    .bind(safe_lag_seconds.max(0))
+    .bind(limit)
     .fetch_all(&mut **tx)
     .await?;
 
-    let mut out = Vec::with_capacity(sql_rows.len());
-    let mut keys = Vec::with_capacity(sql_rows.len());
-    let mut last = None;
-    for r in sql_rows {
-        let id: Uuid = r.try_get("id")?;
-        let version: i64 = r.try_get("version")?;
-        let updated_iso: String = r.try_get("updated_iso")?;
-        last = Some((updated_iso.clone(), id));
-        keys.push((id, version));
-        out.push(ExportedFactRow::PaymentAttempt {
-            attempt_id: id,
-            intent_id: r.try_get("intent_id")?,
-            operation_id: r.try_get("operation_id")?,
-            tenant_id: r.try_get("tenant_id")?,
-            mode: r.try_get("mode")?,
-            rail: r.try_get("rail")?,
-            provider_key: r.try_get("provider_key")?,
-            account_ref: r.try_get("account_ref")?,
-            status: r.try_get("status")?,
-            version,
-            updated_at: updated_iso,
-        });
-    }
-    Ok((out, keys, last))
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let id: Uuid = r.get("id");
+            let version: i64 = r.get("version");
+            let updated_at: String = r.get("updated_at");
+            (
+                updated_at.clone(),
+                id,
+                version,
+                ExportedFactRow::PaymentAttempt {
+                    attempt_id: id,
+                    intent_id: r.get("intent_id"),
+                    operation_id: r.get("operation_id"),
+                    tenant_id: r.get("tenant_id"),
+                    mode: r.get("mode"),
+                    rail: r.get("rail"),
+                    provider_key: r.get("provider_key"),
+                    account_ref: r.get("account_ref"),
+                    status: r.get("status"),
+                    version,
+                    updated_at,
+                },
+            )
+        })
+        .collect())
 }
 
-async fn extract_money_events(
+async fn fetch_unexported_money_events(
     tx: &mut Transaction<'_, Postgres>,
-    tenant_uuid: Uuid,
+    tenant_id: Uuid,
     mode: &str,
-    dataset_name: &str,
-    _wm_id: Uuid,
-    safe_lag_seconds: i64,
-) -> Result<ExtractOut, DbError> {
-    let sql_rows = sqlx::query(
-        "SELECT ev.event_id, ev.tenant_id, ev.mode, ev.kind, ev.intent_id, ev.operation_id,
-                ev.provider_key, ev.account_ref, ev.amount_minor, ev.currency,
-                to_char(ev.claimed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS claimed_iso
-         FROM (
-             SELECT COALESCE(c.economic_event_id, c.id) AS event_id,
-                    c.tenant_id, c.mode::text AS mode, 'PAYMENT_CAPTURED' AS kind,
-                    c.intent_id, COALESCE(c.operation_id, c.attempt_id) AS operation_id,
-                    c.provider_key, c.provider_account_ref AS account_ref,
-                    c.amount_minor, c.currency::text AS currency, c.claimed_at
-             FROM app.evidence_claims c
-             UNION ALL
-             SELECT rc.economic_event_id AS event_id,
-                    rc.tenant_id, rc.mode::text AS mode, 'REFUND_SUCCEEDED' AS kind,
-                    rc.intent_id, rc.operation_id,
-                    rc.provider_key, rc.provider_account_ref AS account_ref,
-                    rc.amount_minor, rc.currency::text AS currency, rc.claimed_at
-             FROM app.refund_evidence_claims rc
-         ) ev
-         JOIN app.export_checkpoints cp
-           ON cp.tenant_id = $1 AND cp.mode = $2::app.environment_mode AND cp.dataset = $3
-         WHERE (ev.claimed_at, ev.event_id) > (cp.watermark_at, cp.watermark_id)
-           AND ev.claimed_at <= now() - ($4 * interval '1 second')
+    limit: i64,
+) -> Result<Vec<FactCandidate>, DbError> {
+    let rows = sqlx::query(
+        "SELECT ec.id, ec.tenant_id, ec.mode::text AS mode, ec.intent_id, ec.operation_id,
+                ec.provider_key, ec.account_ref, ec.amount_minor, ec.currency::text AS currency,
+                ec.claimed_at::text AS claimed_at
+         FROM app.evidence_claims ec
+         WHERE ec.tenant_id = $1 AND ec.mode = $2::app.environment_mode
            AND NOT EXISTS (
-               SELECT 1 FROM app.export_event_claims cl
-               JOIN app.export_batches b ON b.id = cl.batch_id
-               WHERE cl.tenant_id = ev.tenant_id AND cl.mode = ev.mode::app.environment_mode AND cl.dataset = $3
-                 AND cl.fact_id = ev.event_id AND cl.fact_version = 1
-                 AND b.status = 'PUBLISHED'
+             SELECT 1 FROM app.export_event_claims c
+             WHERE c.tenant_id = ec.tenant_id
+               AND c.mode = ec.mode
+               AND c.dataset = 'fact_money_event'
+               AND c.fact_id = ec.id
+               AND c.fact_version >= 1
            )
-         ORDER BY ev.claimed_at ASC, ev.event_id ASC",
+         ORDER BY ec.claimed_at ASC, ec.id ASC
+         LIMIT $3",
     )
-    .bind(tenant_uuid)
+    .bind(tenant_id)
     .bind(mode)
-    .bind(dataset_name)
-    .bind(safe_lag_seconds.max(0))
+    .bind(limit)
     .fetch_all(&mut **tx)
     .await?;
 
-    let mut out = Vec::with_capacity(sql_rows.len());
-    let mut keys = Vec::with_capacity(sql_rows.len());
-    let mut last = None;
-    for r in sql_rows {
-        let id: Uuid = r.try_get("event_id")?;
-        let claimed_iso: String = r.try_get("claimed_iso")?;
-        last = Some((claimed_iso.clone(), id));
-        keys.push((id, 1));
-        out.push(ExportedFactRow::MoneyEvent {
-            event_id: id,
-            tenant_id: r.try_get("tenant_id")?,
-            mode: r.try_get("mode")?,
-            kind: r.try_get("kind")?,
-            intent_id: r.try_get("intent_id")?,
-            operation_id: r.try_get("operation_id")?,
-            provider_key: r.try_get("provider_key")?,
-            account_ref: r.try_get("account_ref")?,
-            amount_minor: r.try_get("amount_minor")?,
-            currency: r.try_get::<String, _>("currency")?.trim().to_owned(),
-            claimed_at: claimed_iso,
-        });
-    }
-    Ok((out, keys, last))
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let id: Uuid = r.get("id");
+            let claimed_at: String = r.get("claimed_at");
+            (
+                claimed_at.clone(),
+                id,
+                1,
+                ExportedFactRow::MoneyEvent {
+                    event_id: id,
+                    tenant_id: r.get("tenant_id"),
+                    mode: r.get("mode"),
+                    kind: "PAYMENT_CAPTURE_CONFIRMED".to_owned(),
+                    intent_id: r.get("intent_id"),
+                    operation_id: r.get("operation_id"),
+                    provider_key: r.get("provider_key"),
+                    account_ref: r.get("account_ref"),
+                    amount_minor: r.get("amount_minor"),
+                    currency: r.get("currency"),
+                    claimed_at,
+                },
+            )
+        })
+        .collect())
 }
 
-async fn extract_refunds(
+async fn fetch_unexported_refunds(
     tx: &mut Transaction<'_, Postgres>,
-    tenant_uuid: Uuid,
+    tenant_id: Uuid,
     mode: &str,
-    dataset_name: &str,
-    _wm_id: Uuid,
-    safe_lag_seconds: i64,
-) -> Result<ExtractOut, DbError> {
-    let sql_rows = sqlx::query(
-        "SELECT r.id, r.intent_id, r.attempt_id, r.operation_id, r.tenant_id, r.mode::text AS mode,
-                r.provider_key, r.provider_account_ref AS account_ref, r.amount_minor,
-                r.currency::text AS currency, r.status, r.version,
-                to_char(r.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS updated_iso
-         FROM app.refunds r
-         JOIN app.export_checkpoints cp
-           ON cp.tenant_id = $1 AND cp.mode = $2::app.environment_mode AND cp.dataset = $3
-         WHERE (r.updated_at, r.id) > (cp.watermark_at, cp.watermark_id)
-           AND r.updated_at <= now() - ($4 * interval '1 second')
+    limit: i64,
+) -> Result<Vec<FactCandidate>, DbError> {
+    let rows = sqlx::query(
+        "SELECT rf.id, rf.intent_id, rf.attempt_id, rf.operation_id, rf.tenant_id,
+                rf.mode::text AS mode, rf.provider_key, rf.provider_account_ref AS account_ref, rf.amount_minor,
+                rf.currency::text AS currency, rf.status::text AS status, rf.version,
+                rf.updated_at::text AS updated_at
+         FROM app.refunds rf
+         WHERE rf.tenant_id = $1 AND rf.mode = $2::app.environment_mode
            AND NOT EXISTS (
-               SELECT 1 FROM app.export_event_claims c
-               JOIN app.export_batches b ON b.id = c.batch_id
-               WHERE c.tenant_id = r.tenant_id AND c.mode = r.mode AND c.dataset = $3
-                 AND c.fact_id = r.id AND c.fact_version = r.version
-                 AND b.status = 'PUBLISHED'
+             SELECT 1 FROM app.export_event_claims c
+             WHERE c.tenant_id = rf.tenant_id
+               AND c.mode = rf.mode
+               AND c.dataset = 'fact_refund'
+               AND c.fact_id = rf.id
+               AND c.fact_version >= rf.version
            )
-         ORDER BY r.updated_at ASC, r.id ASC",
+         ORDER BY rf.updated_at ASC, rf.id ASC
+         LIMIT $3",
     )
-    .bind(tenant_uuid)
+    .bind(tenant_id)
     .bind(mode)
-    .bind(dataset_name)
-    .bind(safe_lag_seconds.max(0))
+    .bind(limit)
     .fetch_all(&mut **tx)
     .await?;
 
-    let mut out = Vec::with_capacity(sql_rows.len());
-    let mut keys = Vec::with_capacity(sql_rows.len());
-    let mut last = None;
-    for r in sql_rows {
-        let id: Uuid = r.try_get("id")?;
-        let version: i64 = r.try_get("version")?;
-        let updated_iso: String = r.try_get("updated_iso")?;
-        last = Some((updated_iso.clone(), id));
-        keys.push((id, version));
-        out.push(ExportedFactRow::Refund {
-            refund_id: id,
-            intent_id: r.try_get("intent_id")?,
-            attempt_id: r.try_get("attempt_id")?,
-            operation_id: r.try_get("operation_id")?,
-            tenant_id: r.try_get("tenant_id")?,
-            mode: r.try_get("mode")?,
-            provider_key: r.try_get("provider_key")?,
-            account_ref: r.try_get("account_ref")?,
-            amount_minor: r.try_get("amount_minor")?,
-            currency: r.try_get::<String, _>("currency")?.trim().to_owned(),
-            status: r.try_get("status")?,
-            version,
-            updated_at: updated_iso,
-        });
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let id: Uuid = r.get("id");
+            let version: i64 = r.get("version");
+            let updated_at: String = r.get("updated_at");
+            (
+                updated_at.clone(),
+                id,
+                version,
+                ExportedFactRow::Refund {
+                    refund_id: id,
+                    intent_id: r.get("intent_id"),
+                    attempt_id: r.get("attempt_id"),
+                    operation_id: r.get("operation_id"),
+                    tenant_id: r.get("tenant_id"),
+                    mode: r.get("mode"),
+                    provider_key: r.get("provider_key"),
+                    account_ref: r.get("account_ref"),
+                    amount_minor: r.get("amount_minor"),
+                    currency: r.get("currency"),
+                    status: r.get("status"),
+                    version,
+                    updated_at,
+                },
+            )
+        })
+        .collect())
+}
+
+fn serialize_currency_sums(sums: &BTreeMap<String, i128>) -> String {
+    let mut out = String::from("{");
+    for (idx, (currency, total)) in sums.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "\"{currency}\":{total}");
     }
-    Ok((out, keys, last))
+    out.push('}');
+    out
 }

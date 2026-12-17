@@ -109,8 +109,10 @@ jobs:
           PGPASSWORD="$PGPASSWORD_GW" psql -h 127.0.0.1 -p 15432 -U gateway_admin -d gateway_sandbox -v ON_ERROR_STOP=1 <<'SQL'
             CREATE ROLE gateway_migrator LOGIN PASSWORD 'ci_gw_mig_pw' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;
             CREATE ROLE gateway_app LOGIN PASSWORD 'ci_gw_app_pw' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;
+            CREATE ROLE gateway_exporter LOGIN PASSWORD 'ci_gw_exp_pw' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;
+            GRANT CONNECT ON DATABASE gateway_sandbox TO gateway_exporter;
             GRANT USAGE, CREATE ON SCHEMA public TO gateway_migrator;
-            GRANT USAGE ON SCHEMA public TO gateway_app;
+            GRANT USAGE ON SCHEMA public TO gateway_app, gateway_exporter;
           SQL
           PGPASSWORD="$PGPASSWORD_FB" psql -h 127.0.0.1 -p 15433 -U fakebank_admin -d fake_bank_sandbox -v ON_ERROR_STOP=1 <<'SQL'
             CREATE ROLE fakebank_migrator LOGIN PASSWORD 'ci_fb_mig_pw' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;
@@ -147,6 +149,7 @@ jobs:
       - name: Run Rust PostgreSQL integration tests
         env:
           DATABASE_URL: postgres://gateway_app:ci_gw_app_pw@127.0.0.1:15432/gateway_sandbox
+          ANALYTICS_EXPORT_DATABASE_URL: postgres://gateway_exporter:ci_gw_exp_pw@127.0.0.1:15432/gateway_sandbox
           REQUIRE_DB_TESTS: "1"
         run: cargo test --workspace --locked
 
