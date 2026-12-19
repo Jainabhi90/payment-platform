@@ -37,10 +37,13 @@ version = "0.1.0"
 dependencies = [
  "arrow",
  "bytes",
+ "contracts",
+ "database",
  "datafusion",
  "domain",
  "parquet",
  "sha2",
+ "sqlx",
  "tokio",
 ]
 

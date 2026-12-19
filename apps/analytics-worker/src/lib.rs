@@ -1,6 +1,7 @@
 //! Read-only analytics over committed, tenant-scoped snapshot bytes.
 //! Authentication, manifest publication and storage access belong to the caller.
 
+pub mod export_pipeline;
 mod parquet;
 mod query;
 mod schema;

@@ -206,11 +206,24 @@ pub struct ExportedFactBatch {
     pub batch_id: Uuid,
     pub dataset: ExportDataset,
     pub batch_seq: i64,
+    pub lease_generation: i64,
     pub row_count: i64,
     pub currency_sums: BTreeMap<String, i128>,
     pub currency_sums_json: String,
     pub checksum_sha256: String,
     pub rows: Vec<ExportedFactRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishedPartRecord {
+    pub batch_id: Uuid,
+    pub manifest_id: Uuid,
+    pub file_uri: String,
+    pub file_sha256: String,
+    pub row_count: i64,
+    pub currency_sums_json: String,
+    pub canonical_rows_sha256: String,
+    pub as_of_epoch_micros: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -346,16 +359,9 @@ impl AnalyticsExportRepository {
             .max()
             .unwrap_or_else(Uuid::nil);
 
-        let next_seq: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(MAX(batch_seq), 0) + 1
-             FROM app.export_batches
-             WHERE tenant_id = $1 AND mode = $2::app.environment_mode AND dataset = $3",
-        )
-        .bind(tenant_uuid)
-        .bind(mode_str)
-        .bind(dataset_str)
-        .fetch_one(&mut *tx)
-        .await?;
+        let next_seq: i64 = sqlx::query_scalar("SELECT nextval('app.export_batch_seq')")
+            .fetch_one(&mut *tx)
+            .await?;
 
         let batch_id: Uuid = sqlx::query_scalar(
             "INSERT INTO app.export_batches (
@@ -497,6 +503,7 @@ impl AnalyticsExportRepository {
             batch_id,
             dataset,
             batch_seq: next_seq,
+            lease_generation: 1,
             row_count,
             currency_sums,
             currency_sums_json,
@@ -900,7 +907,8 @@ impl AnalyticsExportRepository {
             .await?;
 
             sqlx::query(
-                "UPDATE app.export_batches SET status = 'FAILED'
+                "UPDATE app.export_batches
+                 SET status = 'FAILED', lease_generation = lease_generation + 1
                  WHERE id = $1 AND tenant_id = $2 AND mode = $3::app.environment_mode",
             )
             .bind(batch_id)
@@ -912,6 +920,190 @@ impl AnalyticsExportRepository {
 
         tx.commit().await?;
         Ok(count)
+    }
+
+    /// Bumps lease_generation on an active batch (simulating lease takeover / fencing).
+    pub async fn bump_lease_generation(
+        &self,
+        ctx: &TenantContext,
+        batch_id: Uuid,
+        new_owner: &str,
+    ) -> Result<i64, DbError> {
+        let tenant_uuid = parse_uuid(&ctx.tenant_id().to_string())?;
+        let mode_str = ctx.mode().as_str();
+        let mut tx = begin_scoped_tx(&self.pool, ctx).await?;
+        let lease_gen: i64 = sqlx::query_scalar(
+            "UPDATE app.export_batches
+             SET lease_generation = lease_generation + 1, lease_owner = $1
+             WHERE id = $2 AND tenant_id = $3 AND mode = $4::app.environment_mode
+             RETURNING lease_generation",
+        )
+        .bind(new_owner)
+        .bind(batch_id)
+        .bind(tenant_uuid)
+        .bind(mode_str)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(lease_gen)
+    }
+
+    /// Fenced variant of `record_validated_file_receipt` enforcing `lease_generation`.
+    pub async fn record_validated_file_receipt_fenced(
+        &self,
+        ctx: &TenantContext,
+        input: &ValidatedFileReceiptInput,
+        expected_lease_generation: i64,
+    ) -> Result<ValidatedFileReceipt, DbError> {
+        let tenant_uuid = parse_uuid(&ctx.tenant_id().to_string())?;
+        let mode_str = ctx.mode().as_str();
+        let mut tx = begin_scoped_tx(&self.pool, ctx).await?;
+        let actual_gen: i64 = sqlx::query_scalar(
+            "SELECT lease_generation FROM app.export_batches
+             WHERE id = $1 AND tenant_id = $2 AND mode = $3::app.environment_mode
+             FOR UPDATE",
+        )
+        .bind(input.batch_id)
+        .bind(tenant_uuid)
+        .bind(mode_str)
+        .fetch_one(&mut *tx)
+        .await?;
+        if actual_gen != expected_lease_generation {
+            return Err(DbError::InvalidState(format!(
+                "stale lease generation: expected {expected_lease_generation}, actual {actual_gen}"
+            )));
+        }
+        tx.commit().await?;
+        self.record_validated_file_receipt(ctx, input).await
+    }
+
+    /// Fenced variant of `publish_export_manifest` enforcing `lease_generation`.
+    pub async fn publish_export_manifest_fenced(
+        &self,
+        ctx: &TenantContext,
+        batch_id: Uuid,
+        expected_lease_generation: i64,
+    ) -> Result<PublishedManifest, DbError> {
+        let tenant_uuid = parse_uuid(&ctx.tenant_id().to_string())?;
+        let mode_str = ctx.mode().as_str();
+        let mut tx = begin_scoped_tx(&self.pool, ctx).await?;
+        let actual_gen: i64 = sqlx::query_scalar(
+            "SELECT lease_generation FROM app.export_batches
+             WHERE id = $1 AND tenant_id = $2 AND mode = $3::app.environment_mode
+             FOR UPDATE",
+        )
+        .bind(batch_id)
+        .bind(tenant_uuid)
+        .bind(mode_str)
+        .fetch_one(&mut *tx)
+        .await?;
+        if actual_gen != expected_lease_generation {
+            return Err(DbError::InvalidState(format!(
+                "stale lease generation: expected {expected_lease_generation}, actual {actual_gen}"
+            )));
+        }
+        tx.commit().await?;
+        self.publish_export_manifest(ctx, batch_id).await
+    }
+
+    /// Lists all published Parquet part records for a dataset in deterministic batch_seq order.
+    pub async fn list_published_parts(
+        &self,
+        ctx: &TenantContext,
+        dataset: ExportDataset,
+    ) -> Result<Vec<PublishedPartRecord>, DbError> {
+        let dataset_str = dataset.as_str()?;
+        let tenant_uuid = parse_uuid(&ctx.tenant_id().to_string())?;
+        let mode_str = ctx.mode().as_str();
+        let mut tx = begin_scoped_tx(&self.pool, ctx).await?;
+
+        let rows = sqlx::query(
+            "SELECT m.id AS manifest_id, m.batch_id, r.file_uri, r.file_sha256,
+                    r.row_count, r.currency_sums_json, r.canonical_rows_sha256,
+                    (EXTRACT(EPOCH FROM m.as_of) * 1000000)::bigint AS as_of_micros
+             FROM app.export_manifests m
+             JOIN app.export_file_receipts r
+               ON r.batch_id = m.batch_id AND r.tenant_id = m.tenant_id AND r.mode = m.mode
+             JOIN app.export_batches b
+               ON b.id = m.batch_id AND b.tenant_id = m.tenant_id AND b.mode = m.mode
+             WHERE m.tenant_id = $1 AND m.mode = $2::app.environment_mode AND m.dataset = $3
+               AND b.status = 'PUBLISHED'
+             ORDER BY b.batch_seq ASC, m.published_at ASC",
+        )
+        .bind(tenant_uuid)
+        .bind(mode_str)
+        .bind(dataset_str)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| PublishedPartRecord {
+                batch_id: r.get("batch_id"),
+                manifest_id: r.get("manifest_id"),
+                file_uri: r.get("file_uri"),
+                file_sha256: r.get("file_sha256"),
+                row_count: r.get("row_count"),
+                currency_sums_json: r.get("currency_sums_json"),
+                canonical_rows_sha256: r.get("canonical_rows_sha256"),
+                as_of_epoch_micros: r.get("as_of_micros"),
+            })
+            .collect())
+    }
+
+    /// Returns true ONLY when zero unexported committed facts and zero non-published batches remain.
+    pub async fn is_dataset_complete(
+        &self,
+        ctx: &TenantContext,
+        dataset: ExportDataset,
+    ) -> Result<bool, DbError> {
+        let dataset_str = match dataset.as_str() {
+            Ok(s) => s,
+            Err(_) => return Ok(false),
+        };
+        let tenant_uuid = parse_uuid(&ctx.tenant_id().to_string())?;
+        let mode_str = ctx.mode().as_str();
+        let mut tx = begin_scoped_tx(&self.pool, ctx).await?;
+
+        let has_inflight: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+               SELECT 1 FROM app.export_batches
+               WHERE tenant_id = $1 AND mode = $2::app.environment_mode AND dataset = $3
+                 AND status IN ('CLAIMED', 'STAGED', 'VALIDATED')
+             )",
+        )
+        .bind(tenant_uuid)
+        .bind(mode_str)
+        .bind(dataset_str)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        if has_inflight {
+            tx.commit().await?;
+            return Ok(false);
+        }
+
+        let remaining = match dataset {
+            ExportDataset::FactPaymentIntent => {
+                fetch_unexported_payment_intents(&mut tx, tenant_uuid, mode_str, 1).await?
+            }
+            ExportDataset::FactPaymentAttempt => {
+                fetch_unexported_payment_attempts(&mut tx, tenant_uuid, mode_str, 1).await?
+            }
+            ExportDataset::FactMoneyEvent => {
+                fetch_unexported_money_events(&mut tx, tenant_uuid, mode_str, 1).await?
+            }
+            ExportDataset::FactRefund => {
+                fetch_unexported_refunds(&mut tx, tenant_uuid, mode_str, 1).await?
+            }
+            ExportDataset::FactSettlement | ExportDataset::FactReconCase => {
+                tx.commit().await?;
+                return Ok(false);
+            }
+        };
+        tx.commit().await?;
+        Ok(remaining.is_empty())
     }
 }
 
@@ -982,9 +1174,12 @@ async fn fetch_unexported_payment_attempts(
 ) -> Result<Vec<FactCandidate>, DbError> {
     let rows = sqlx::query(
         "SELECT pa.id, pa.intent_id, pa.operation_id, pa.tenant_id, pa.mode::text AS mode,
-                pa.rail, pa.provider_key, pa.account_ref, pa.status::text AS status,
-                pa.version, pa.updated_at::text AS updated_at
+                pa.rail, pa.provider_key,
+                COALESCE(ars.selected_account_ref, 'acct_01') AS account_ref,
+                pa.status::text AS status, pa.version, pa.updated_at::text AS updated_at
          FROM app.payment_attempts pa
+         LEFT JOIN app.attempt_route_snapshots ars
+           ON ars.attempt_id = pa.id AND ars.tenant_id = pa.tenant_id AND ars.mode = pa.mode
          WHERE pa.tenant_id = $1 AND pa.mode = $2::app.environment_mode
            AND NOT EXISTS (
              SELECT 1 FROM app.export_event_claims c
@@ -1039,8 +1234,8 @@ async fn fetch_unexported_money_events(
 ) -> Result<Vec<FactCandidate>, DbError> {
     let rows = sqlx::query(
         "SELECT ec.id, ec.tenant_id, ec.mode::text AS mode, ec.intent_id, ec.operation_id,
-                ec.provider_key, ec.account_ref, ec.amount_minor, ec.currency::text AS currency,
-                ec.claimed_at::text AS claimed_at
+                ec.provider_key, ec.provider_account_ref AS account_ref, ec.amount_minor,
+                ec.currency::text AS currency, ec.claimed_at::text AS claimed_at
          FROM app.evidence_claims ec
          WHERE ec.tenant_id = $1 AND ec.mode = $2::app.environment_mode
            AND NOT EXISTS (
