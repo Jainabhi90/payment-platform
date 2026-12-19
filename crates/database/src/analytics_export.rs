@@ -520,22 +520,11 @@ impl AnalyticsExportRepository {
         }))
     }
 
-    /// Records a durable validated file receipt after Parquet/Arrow staging verifies row counts,
-    /// exact monetary totals, and canonical row checksums. Required before manifest publication.
-    pub async fn record_validated_file_receipt(
-        &self,
-        ctx: &TenantContext,
-        input: &ValidatedFileReceiptInput,
-    ) -> Result<ValidatedFileReceipt, DbError> {
-        self.record_validated_file_receipt_inner(ctx, input, None)
-            .await
-    }
-
     async fn record_validated_file_receipt_inner(
         &self,
         ctx: &TenantContext,
         input: &ValidatedFileReceiptInput,
-        expected_lease_generation: Option<i64>,
+        expected_lease_generation: i64,
     ) -> Result<ValidatedFileReceipt, DbError> {
         let tenant_uuid = parse_uuid(&ctx.tenant_id().to_string())?;
         let mode_str = ctx.mode().as_str();
@@ -571,11 +560,9 @@ impl AnalyticsExportRepository {
         .ok_or_else(|| DbError::InvalidState("export batch not found".to_owned()))?;
 
         let actual_gen: i64 = batch.get("lease_generation");
-        if let Some(expected_gen) = expected_lease_generation
-            && actual_gen != expected_gen
-        {
+        if actual_gen != expected_lease_generation {
             return Err(DbError::InvalidState(format!(
-                "stale lease generation: expected {expected_gen}, actual {actual_gen}"
+                "stale lease generation: expected {expected_lease_generation}, actual {actual_gen}"
             )));
         }
 
@@ -689,22 +676,11 @@ impl AnalyticsExportRepository {
         })
     }
 
-    /// Publishes an immutable manifest ONLY if a durable validated file receipt exists,
-    /// then advances the dataset checkpoint monotonically. Idempotent on retry.
-    pub async fn publish_export_manifest(
-        &self,
-        ctx: &TenantContext,
-        batch_id: Uuid,
-    ) -> Result<PublishedManifest, DbError> {
-        self.publish_export_manifest_inner(ctx, batch_id, None)
-            .await
-    }
-
     async fn publish_export_manifest_inner(
         &self,
         ctx: &TenantContext,
         batch_id: Uuid,
-        expected_lease_generation: Option<i64>,
+        expected_lease_generation: i64,
     ) -> Result<PublishedManifest, DbError> {
         let tenant_uuid = parse_uuid(&ctx.tenant_id().to_string())?;
         let mode_str = ctx.mode().as_str();
@@ -725,11 +701,9 @@ impl AnalyticsExportRepository {
         .ok_or_else(|| DbError::InvalidState("export batch not found".to_owned()))?;
 
         let actual_gen: i64 = batch.get("lease_generation");
-        if let Some(expected_gen) = expected_lease_generation
-            && actual_gen != expected_gen
-        {
+        if actual_gen != expected_lease_generation {
             return Err(DbError::InvalidState(format!(
-                "stale lease generation: expected {expected_gen}, actual {actual_gen}"
+                "stale lease generation: expected {expected_lease_generation}, actual {actual_gen}"
             )));
         }
 
@@ -1007,7 +981,7 @@ impl AnalyticsExportRepository {
         input: &ValidatedFileReceiptInput,
         expected_lease_generation: i64,
     ) -> Result<ValidatedFileReceipt, DbError> {
-        self.record_validated_file_receipt_inner(ctx, input, Some(expected_lease_generation))
+        self.record_validated_file_receipt_inner(ctx, input, expected_lease_generation)
             .await
     }
 
@@ -1019,7 +993,7 @@ impl AnalyticsExportRepository {
         batch_id: Uuid,
         expected_lease_generation: i64,
     ) -> Result<PublishedManifest, DbError> {
-        self.publish_export_manifest_inner(ctx, batch_id, Some(expected_lease_generation))
+        self.publish_export_manifest_inner(ctx, batch_id, expected_lease_generation)
             .await
     }
 

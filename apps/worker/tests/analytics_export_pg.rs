@@ -335,7 +335,7 @@ async fn v2_analytical_export_completeness_concurrency_receipts_and_recovery() {
 
     assert!(matches!(
         export_repo
-            .publish_export_manifest(&ctx_a, batch_a1.batch_id)
+            .publish_export_manifest_fenced(&ctx_a, batch_a1.batch_id, batch_a1.lease_generation)
             .await,
         Err(DbError::InvalidState(_))
     ));
@@ -344,24 +344,52 @@ async fn v2_analytical_export_completeness_concurrency_receipts_and_recovery() {
     bad_receipt.currency_sums = BTreeMap::from([("INR".to_owned(), 99_999)]);
     assert!(matches!(
         export_repo
-            .record_validated_file_receipt(&ctx_a, &bad_receipt)
+            .record_validated_file_receipt_fenced(&ctx_a, &bad_receipt, batch_a1.lease_generation)
+            .await,
+        Err(DbError::InvalidState(_))
+    ));
+
+    // Stale worker passing wrong lease_generation cannot record receipt.
+    assert!(matches!(
+        export_repo
+            .record_validated_file_receipt_fenced(
+                &ctx_a,
+                &receipt_for_batch(&batch_a1, "a1"),
+                batch_a1.lease_generation + 99,
+            )
             .await,
         Err(DbError::InvalidState(_))
     ));
 
     let valid_receipt = export_repo
-        .record_validated_file_receipt(&ctx_a, &receipt_for_batch(&batch_a1, "a1"))
+        .record_validated_file_receipt_fenced(
+            &ctx_a,
+            &receipt_for_batch(&batch_a1, "a1"),
+            batch_a1.lease_generation,
+        )
         .await
         .expect("record valid receipt");
     assert_eq!(valid_receipt.row_count, 2);
 
+    // Stale worker passing wrong lease_generation cannot publish manifest.
+    assert!(matches!(
+        export_repo
+            .publish_export_manifest_fenced(
+                &ctx_a,
+                batch_a1.batch_id,
+                batch_a1.lease_generation + 99
+            )
+            .await,
+        Err(DbError::InvalidState(_))
+    ));
+
     // Idempotent publication returns same manifest without double-counting checkpoint.
     let pub1 = export_repo
-        .publish_export_manifest(&ctx_a, batch_a1.batch_id)
+        .publish_export_manifest_fenced(&ctx_a, batch_a1.batch_id, batch_a1.lease_generation)
         .await
         .expect("publish 1");
     let pub2 = export_repo
-        .publish_export_manifest(&ctx_a, batch_a1.batch_id)
+        .publish_export_manifest_fenced(&ctx_a, batch_a1.batch_id, batch_a1.lease_generation)
         .await
         .expect("publish 2 idempotent");
     assert_eq!(pub1.manifest.manifest_id, pub2.manifest.manifest_id);
@@ -403,11 +431,15 @@ async fn v2_analytical_export_completeness_concurrency_receipts_and_recovery() {
     assert_eq!(late_batch.row_count, 1);
     assert_eq!(late_batch.currency_sums.get("INR").copied(), Some(15_000));
     export_repo
-        .record_validated_file_receipt(&ctx_a, &receipt_for_batch(&late_batch, "late"))
+        .record_validated_file_receipt_fenced(
+            &ctx_a,
+            &receipt_for_batch(&late_batch, "late"),
+            late_batch.lease_generation,
+        )
         .await
         .expect("receipt late");
     export_repo
-        .publish_export_manifest(&ctx_a, late_batch.batch_id)
+        .publish_export_manifest_fenced(&ctx_a, late_batch.batch_id, late_batch.lease_generation)
         .await
         .expect("publish late");
 
@@ -431,11 +463,15 @@ async fn v2_analytical_export_completeness_concurrency_receipts_and_recovery() {
     assert_eq!(rev_batch.row_count, 1);
     assert_eq!(rev_batch.currency_sums.get("INR").copied(), Some(10_000));
     export_repo
-        .record_validated_file_receipt(&ctx_a, &receipt_for_batch(&rev_batch, "rev"))
+        .record_validated_file_receipt_fenced(
+            &ctx_a,
+            &receipt_for_batch(&rev_batch, "rev"),
+            rev_batch.lease_generation,
+        )
         .await
         .expect("receipt rev");
     export_repo
-        .publish_export_manifest(&ctx_a, rev_batch.batch_id)
+        .publish_export_manifest_fenced(&ctx_a, rev_batch.batch_id, rev_batch.lease_generation)
         .await
         .expect("publish rev");
 
@@ -462,7 +498,11 @@ async fn v2_analytical_export_completeness_concurrency_receipts_and_recovery() {
     assert_eq!(ref_retry.row_count, 2);
     assert_eq!(ref_retry.currency_sums.get("INR").copied(), Some(7_000));
     export_repo
-        .record_validated_file_receipt(&ctx_a, &receipt_for_batch(&ref_retry, "ref"))
+        .record_validated_file_receipt_fenced(
+            &ctx_a,
+            &receipt_for_batch(&ref_retry, "ref"),
+            ref_retry.lease_generation,
+        )
         .await
         .expect("receipt ref");
 
@@ -473,7 +513,7 @@ async fn v2_analytical_export_completeness_concurrency_receipts_and_recovery() {
         .expect("recover validated");
     assert_eq!(recovered_after_receipt, 0);
     export_repo
-        .publish_export_manifest(&ctx_a, ref_retry.batch_id)
+        .publish_export_manifest_fenced(&ctx_a, ref_retry.batch_id, ref_retry.lease_generation)
         .await
         .expect("publish ref");
 
