@@ -1,29 +1,39 @@
-//! Authenticated, snapshot-bound Financial Intelligence (FI) delivery & evidence adapters (A-V2-M4A).
+//! Authenticated, snapshot-bound Financial Intelligence (FI) delivery & evidence adapters (A-V2-M4A / A-V2-M5A).
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use database::{AnalyticsExportRepository, ExportDataset};
 use domain::payment::OrderWindow;
-use domain::payment::routing::{ProviderCandidate, RouteHistory, RoutePolicy, RouteRequest};
+use domain::payment::routing::{ProviderCandidate, RoutePolicy, RouteRequest};
 use domain::{OrderStatus, TenantContext, Uuid as DomainUuid};
 
-use crate::export_pipeline::{SnapshotAssemblyLimits, assemble_authorized_snapshot_with_limits};
+use crate::export_pipeline::{SnapshotAssemblyLimits, assemble_authorized_snapshot_with_evidence};
 use crate::intelligence::{
     self, AnomalyPolicy, Evidence, RecoveryPermission, Report, Request as FiRequest, RoutingInput,
     SnapshotEvidence, Unavailable, Window,
 };
 use crate::{AnalyticsError as E, Completeness, Limits, QueryMetadata};
 
+/// Trusted server-side consent provider bound to `(scope, snapshot_id, as_of)`.
+/// Never populate from unverified caller request JSON.
+pub trait TrustedConsentProvider: Send + Sync {
+    fn load_consented_orders(
+        &self,
+        scope: TenantContext,
+        snapshot_id: DomainUuid,
+        as_of: i64,
+    ) -> Result<BTreeMap<DomainUuid, bool>, E>;
+}
+
 #[derive(Debug, Clone)]
 pub struct RoutingDeliveryConfig<'a> {
     pub request: RouteRequest,
-    pub history: RouteHistory<'a>,
+    pub history: domain::payment::routing::RouteHistory<'a>,
     pub provider_policy: &'a RoutePolicy,
     pub candidates: &'a [ProviderCandidate],
 }
 
-#[derive(Debug, Clone)]
 pub struct IntelligenceDeliveryRequest<'a> {
     pub snapshot_id: DomainUuid,
     pub query_id: DomainUuid,
@@ -32,8 +42,8 @@ pub struct IntelligenceDeliveryRequest<'a> {
     pub now_micros: i64,
     pub anomaly_policy: AnomalyPolicy,
     pub routing: Option<RoutingDeliveryConfig<'a>>,
-    /// Verified consent keyed by order UUID. When `None`, recovery consent is never fabricated.
-    pub consent_by_order: Option<BTreeMap<DomainUuid, bool>>,
+    /// Trusted server-side consent source. When `None`, recovery consent is never fabricated.
+    pub consent_provider: Option<&'a dyn TrustedConsentProvider>,
     pub limits: Limits,
 }
 
@@ -53,9 +63,9 @@ pub struct IntelligenceDeliveryResponse {
     pub unavailable_reasons: Vec<UnavailableReasonItem>,
 }
 
-/// Evaluates read-only financial intelligence over an authenticated, `REPEATABLE READ`
-/// snapshot and snapshot-bound PostgreSQL evidence (`app.payment_transitions`, `app.orders`).
-/// Never fabricates missing latency, consent, or gated datasets.
+/// Evaluates all eight read-only financial intelligence engines over an authenticated,
+/// single-view `REPEATABLE READ` snapshot and snapshot-bound PostgreSQL evidence.
+/// Never fabricates missing latency, consent, or gated teammate datasets.
 pub async fn deliver_financial_intelligence(
     repo: &AnalyticsExportRepository,
     ctx: TenantContext,
@@ -69,20 +79,16 @@ pub async fn deliver_financial_intelligence(
         max_parts: 256,
     };
 
-    let (manifest, parts) = assemble_authorized_snapshot_with_limits(
-        repo,
-        ctx,
-        req.snapshot_id,
-        &req.requested_datasets,
-        storage_dir,
-        assembly_limits,
-    )
-    .await?;
-
-    let (raw_latencies, order_records) = repo
-        .read_snapshot_intelligence_evidence(&ctx, manifest.as_of)
-        .await
-        .map_err(|_| E::Data)?;
+    let (manifest, parts, raw_latencies, order_records) =
+        assemble_authorized_snapshot_with_evidence(
+            repo,
+            ctx,
+            req.snapshot_id,
+            &req.requested_datasets,
+            storage_dir,
+            assembly_limits,
+        )
+        .await?;
 
     let mut attempt_latencies: BTreeMap<DomainUuid, u32> = BTreeMap::new();
     for (att_uuid, ms) in raw_latencies {
@@ -102,8 +108,11 @@ pub async fn deliver_financial_intelligence(
         }),
     });
 
-    let recovery_map: Option<BTreeMap<DomainUuid, RecoveryPermission>> =
-        req.consent_by_order.as_ref().map(|consents| {
+    let recovery_map: Option<BTreeMap<DomainUuid, RecoveryPermission>> = match req.consent_provider
+    {
+        Some(provider) => {
+            let consents =
+                provider.load_consented_orders(ctx, manifest.snapshot_id, manifest.as_of)?;
             let mut map = BTreeMap::new();
             for ord in &order_records {
                 let order_id = DomainUuid::from_bytes(*ord.order_id.as_bytes());
@@ -127,8 +136,10 @@ pub async fn deliver_financial_intelligence(
                     },
                 );
             }
-            map
-        });
+            Some(map)
+        }
+        None => None,
+    };
 
     let fi_req = FiRequest {
         window: req.window,
@@ -230,6 +241,36 @@ fn collect_unavailable_reasons(report: &Report) -> Vec<UnavailableReasonItem> {
     if let Evidence::Unavailable(r) = report.recovery {
         out.push(UnavailableReasonItem {
             field: "recovery",
+            reason: r,
+        });
+    }
+    if let Evidence::Unavailable(r) = report.reconciliation.case_outcomes {
+        out.push(UnavailableReasonItem {
+            field: "reconciliation.case_outcomes",
+            reason: r,
+        });
+    }
+    if let Evidence::Unavailable(r) = report.reconciliation.by_leg {
+        out.push(UnavailableReasonItem {
+            field: "reconciliation.by_leg",
+            reason: r,
+        });
+    }
+    if let Evidence::Unavailable(r) = report.processing_cost {
+        out.push(UnavailableReasonItem {
+            field: "processing_cost",
+            reason: r,
+        });
+    }
+    if let Evidence::Unavailable(r) = report.settlement.expected_by_provider {
+        out.push(UnavailableReasonItem {
+            field: "settlement.expected_by_provider",
+            reason: r,
+        });
+    }
+    if let Evidence::Unavailable(r) = report.settlement.observation_details {
+        out.push(UnavailableReasonItem {
+            field: "settlement.observation_details",
             reason: r,
         });
     }

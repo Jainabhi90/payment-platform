@@ -8,9 +8,10 @@ use analytics_worker::intelligence::{
     AnomalyPolicy, Evidence, FI_DEFINITION_VERSION, Signal, Unavailable, Window,
 };
 use analytics_worker::intelligence_delivery::{
-    IntelligenceDeliveryRequest, RoutingDeliveryConfig, deliver_financial_intelligence,
+    IntelligenceDeliveryRequest, RoutingDeliveryConfig, TrustedConsentProvider,
+    deliver_financial_intelligence,
 };
-use analytics_worker::{Completeness, Dataset, Limits};
+use analytics_worker::{AnalyticsError, Completeness, Dataset, Limits};
 use contracts::{EventType, PaymentRail};
 use database::{
     AnalyticsExportRepository, ExportDataset, ExtractBatchConfig, OutboxEnqueuerPort,
@@ -262,6 +263,29 @@ impl Drop for TempStorageDir {
     }
 }
 
+struct TestTrustedConsentProvider {
+    expected_scope: TenantContext,
+    expected_snapshot_id: DomainUuid,
+    consents: BTreeMap<DomainUuid, bool>,
+}
+
+impl TrustedConsentProvider for TestTrustedConsentProvider {
+    fn load_consented_orders(
+        &self,
+        scope: TenantContext,
+        snapshot_id: DomainUuid,
+        _as_of: i64,
+    ) -> Result<BTreeMap<DomainUuid, bool>, AnalyticsError> {
+        if scope != self.expected_scope {
+            return Err(AnalyticsError::Scope);
+        }
+        if snapshot_id != self.expected_snapshot_id {
+            return Err(AnalyticsError::Manifest);
+        }
+        Ok(self.consents.clone())
+    }
+}
+
 #[tokio::test]
 async fn pg_to_financial_intelligence_delivery_and_isolation() {
     let database_url = match std::env::var("DATABASE_URL") {
@@ -484,7 +508,7 @@ async fn pg_to_financial_intelligence_delivery_and_isolation() {
                 provider_policy: &policy,
                 candidates: &candidates,
             }),
-            consent_by_order: None,
+            consent_provider: None,
             limits: Limits::default(),
         },
     )
@@ -512,6 +536,25 @@ async fn pg_to_financial_intelligence_delivery_and_isolation() {
             Dataset::Settlements
         )))
     );
+    // Unavailable teammate finance engines (FI-06/07/08) are explicitly reported as DatasetMissing.
+    assert!(matches!(
+        resp_no_consent.report.reconciliation.case_outcomes,
+        Evidence::Unavailable(Unavailable::DatasetMissing(_))
+    ));
+    assert!(matches!(
+        resp_no_consent.report.processing_cost,
+        Evidence::Unavailable(Unavailable::DatasetMissing(_))
+    ));
+    assert!(matches!(
+        resp_no_consent.report.settlement.expected_by_provider,
+        Evidence::Unavailable(Unavailable::DatasetMissing(_))
+    ));
+    assert!(
+        resp_no_consent
+            .unavailable_reasons
+            .iter()
+            .any(|r| r.field == "processing_cost")
+    );
 
     // Exact-result comparisons against PostgreSQL ground truth for tenant A:
     // 3 orders (2 paid: 10_000 + 25_000 = 35_000, 1 unpaid: 8_000), 2 claims = 35_000, 2 refunds = 7_000.
@@ -536,8 +579,13 @@ async fn pg_to_financial_intelligence_delivery_and_isolation() {
         })
     );
 
-    // 2. With verified consent for the unpaid open order: FI-05 surfaces that exact order and 8_000 ceiling.
+    // 2. With trusted server-side consent provider for the unpaid open order: FI-05 surfaces that exact order and 8_000 ceiling.
     let unpaid_domain_id = DomainUuid::from_bytes(*unpaid_order_uuid.as_bytes());
+    let consent_provider = TestTrustedConsentProvider {
+        expected_scope: ctx_a,
+        expected_snapshot_id: snap_id,
+        consents: BTreeMap::from([(unpaid_domain_id, true)]),
+    };
     let resp_with_consent = deliver_financial_intelligence(
         &export_repo,
         ctx_a,
@@ -555,7 +603,7 @@ async fn pg_to_financial_intelligence_delivery_and_isolation() {
             now_micros,
             anomaly_policy,
             routing: None,
-            consent_by_order: Some(BTreeMap::from([(unpaid_domain_id, true)])),
+            consent_provider: Some(&consent_provider),
             limits: Limits::default(),
         },
     )
@@ -568,6 +616,26 @@ async fn pg_to_financial_intelligence_delivery_and_isolation() {
     assert_eq!(rec.order_ids, vec![unpaid_domain_id]);
     assert_eq!(rec.eligible.count, 1);
     assert_eq!(rec.eligible.amount_minor, 8_000);
+
+    // Cross-tenant consent provider check: using ctx_a's consent provider for ctx_b MUST fail with Scope!
+    let cross_tenant_err = deliver_financial_intelligence(
+        &export_repo,
+        ctx_b,
+        &storage.0,
+        &IntelligenceDeliveryRequest {
+            snapshot_id: snap_id,
+            query_id: q_id,
+            requested_datasets: vec![ExportDataset::FactPaymentIntent],
+            window,
+            now_micros,
+            anomaly_policy,
+            routing: None,
+            consent_provider: Some(&consent_provider),
+            limits: Limits::default(),
+        },
+    )
+    .await;
+    assert_eq!(cross_tenant_err.unwrap_err(), AnalyticsError::Scope);
 
     // 3. Tenant B isolation: sees only its 1 paid order (99_000) and 1 refund (1_000).
     let (snap_b, _) = analytics_worker::export_pipeline::assemble_authorized_snapshot(
@@ -604,7 +672,7 @@ async fn pg_to_financial_intelligence_delivery_and_isolation() {
             now_micros,
             anomaly_policy,
             routing: None,
-            consent_by_order: None,
+            consent_provider: None,
             limits: Limits::default(),
         },
     )

@@ -268,6 +268,13 @@ pub struct AuthorizedDatasetSnapshot {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizedSnapshotWithEvidence {
+    pub datasets: Vec<AuthorizedDatasetSnapshot>,
+    pub attempt_latencies_ms: BTreeMap<Uuid, u32>,
+    pub orders: Vec<OrderLifecycleRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublishedManifest {
     pub manifest: ExportManifestDto,
     pub batch_id: Uuid,
@@ -1193,6 +1200,141 @@ impl AnalyticsExportRepository {
 
         tx.commit().await?;
         Ok((latencies, orders))
+    }
+
+    /// Reads the authorized snapshot (`datasets`, `published_parts`, `is_complete`, `watermark`)
+    /// AND snapshot-bound supplementary evidence (`attempt_latencies_ms`, `orders`) in ONE single
+    /// `REPEATABLE READ READ ONLY` PostgreSQL transaction.
+    pub async fn read_authorized_snapshot_with_evidence(
+        &self,
+        ctx: &TenantContext,
+        datasets: &[ExportDataset],
+    ) -> Result<AuthorizedSnapshotWithEvidence, DbError> {
+        let tenant_uuid = parse_uuid(&ctx.tenant_id().to_string())?;
+        let mode_str = ctx.mode().as_str();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+            .bind(ctx.tenant_id().to_string())
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SELECT set_config('app.mode', $1, true)")
+            .bind(mode_str)
+            .execute(&mut *tx)
+            .await?;
+
+        let mut ds_out = Vec::with_capacity(datasets.len());
+        let mut max_as_of = 1_i64;
+        for &dataset in datasets {
+            let Ok(dataset_str) = dataset.as_str() else {
+                ds_out.push(AuthorizedDatasetSnapshot {
+                    dataset,
+                    is_complete: false,
+                    published_parts: Vec::new(),
+                    checkpoint_watermark_micros: 0,
+                });
+                continue;
+            };
+
+            let published_parts =
+                list_published_parts_in_tx(&mut tx, tenant_uuid, mode_str, dataset_str).await?;
+            let is_complete =
+                is_dataset_complete_in_tx(&mut tx, tenant_uuid, mode_str, dataset, dataset_str)
+                    .await?;
+            let checkpoint_watermark_micros: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(
+                   (SELECT (EXTRACT(EPOCH FROM watermark_at) * 1000000)::bigint
+                    FROM app.export_checkpoints
+                    WHERE tenant_id = $1 AND mode = $2::app.environment_mode AND dataset = $3),
+                   0
+                 )",
+            )
+            .bind(tenant_uuid)
+            .bind(mode_str)
+            .bind(dataset_str)
+            .fetch_one(&mut *tx)
+            .await?;
+
+            max_as_of = max_as_of.max(checkpoint_watermark_micros);
+            for p in &published_parts {
+                max_as_of = max_as_of.max(p.as_of_epoch_micros);
+            }
+
+            ds_out.push(AuthorizedDatasetSnapshot {
+                dataset,
+                is_complete,
+                published_parts,
+                checkpoint_watermark_micros,
+            });
+        }
+
+        let latency_rows = sqlx::query(
+            "SELECT d.entity_id AS attempt_id,
+                    FLOOR(EXTRACT(EPOCH FROM (t.occurred_at - d.occurred_at)) * 1000)::bigint AS latency_ms
+             FROM app.payment_transitions d
+             JOIN app.payment_transitions t
+               ON t.tenant_id = d.tenant_id
+              AND t.mode = d.mode
+              AND t.entity_type = 'attempt'
+              AND t.entity_id = d.entity_id
+              AND t.to_state IN ('SUCCEEDED', 'FAILED')
+             WHERE d.tenant_id = $1
+               AND d.mode = $2::app.environment_mode
+               AND d.entity_type = 'attempt'
+               AND d.to_state = 'DISPATCHED'
+               AND d.occurred_at <= (timestamptz 'epoch' + ($3::bigint * interval '1 microsecond'))
+               AND t.occurred_at <= (timestamptz 'epoch' + ($3::bigint * interval '1 microsecond'))
+               AND t.occurred_at >= d.occurred_at",
+        )
+        .bind(tenant_uuid)
+        .bind(mode_str)
+        .bind(max_as_of)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let mut attempt_latencies_ms = BTreeMap::new();
+        for r in latency_rows {
+            let attempt_id: Uuid = r.get("attempt_id");
+            let ms: i64 = r.get("latency_ms");
+            if let Ok(ms_u32) = u32::try_from(ms.max(0)) {
+                attempt_latencies_ms.insert(attempt_id, ms_u32);
+            }
+        }
+
+        let order_rows = sqlx::query(
+            "SELECT id, status,
+                    FLOOR(EXTRACT(EPOCH FROM created_at) * 1000000)::bigint AS created_micros,
+                    FLOOR(EXTRACT(EPOCH FROM expires_at) * 1000000)::bigint AS expires_micros
+             FROM app.orders
+             WHERE tenant_id = $1
+               AND mode = $2::app.environment_mode
+               AND created_at <= (timestamptz 'epoch' + ($3::bigint * interval '1 microsecond'))
+             ORDER BY created_at ASC, id ASC",
+        )
+        .bind(tenant_uuid)
+        .bind(mode_str)
+        .bind(max_as_of)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let orders = order_rows
+            .into_iter()
+            .map(|r| OrderLifecycleRecord {
+                order_id: r.get("id"),
+                status: r.get("status"),
+                created_at_micros: r.get("created_micros"),
+                expires_at_micros: r.get("expires_micros"),
+            })
+            .collect();
+
+        tx.commit().await?;
+        Ok(AuthorizedSnapshotWithEvidence {
+            datasets: ds_out,
+            attempt_latencies_ms,
+            orders,
+        })
     }
 }
 
