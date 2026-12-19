@@ -623,7 +623,7 @@ async fn pg_to_arrow_parquet_datafusion_end_to_end() {
     .await;
     assert_eq!(corrupt_err.unwrap_err(), AnalyticsError::Manifest);
 
-    // 8. Oversized input budget rejection.
+    // 8. Oversized input budget rejection (pre-read file size & row budget).
     let over_err = assemble_authorized_snapshot_with_limits(
         &export_repo,
         ctx_a,
@@ -633,11 +633,44 @@ async fn pg_to_arrow_parquet_datafusion_end_to_end() {
         SnapshotAssemblyLimits {
             max_input_rows: 1,
             max_input_bytes: 16 * 1024 * 1024,
+            max_assembly_bytes: 64 * 1024 * 1024,
             max_parts: 256,
         },
     )
     .await;
     assert_eq!(over_err.unwrap_err(), AnalyticsError::InputLimit);
+
+    let preread_err = assemble_authorized_snapshot_with_limits(
+        &export_repo,
+        ctx_a,
+        snap_id,
+        &[ExportDataset::FactPaymentIntent],
+        &storage.0,
+        SnapshotAssemblyLimits {
+            max_input_rows: 100_000,
+            max_input_bytes: 1,
+            max_assembly_bytes: 64 * 1024 * 1024,
+            max_parts: 256,
+        },
+    )
+    .await;
+    assert_eq!(preread_err.unwrap_err(), AnalyticsError::InputLimit);
+
+    let asm_mem_err = assemble_authorized_snapshot_with_limits(
+        &export_repo,
+        ctx_a,
+        snap_id,
+        &[ExportDataset::FactPaymentIntent],
+        &storage.0,
+        SnapshotAssemblyLimits {
+            max_input_rows: 100_000,
+            max_input_bytes: 16 * 1024 * 1024,
+            max_assembly_bytes: 1,
+            max_parts: 256,
+        },
+    )
+    .await;
+    assert_eq!(asm_mem_err.unwrap_err(), AnalyticsError::MemoryLimit);
 
     // 9. Memory limit rejection in DataFusion.
     let mem_err = query_authorized_snapshot(
@@ -658,7 +691,87 @@ async fn pg_to_arrow_parquet_datafusion_end_to_end() {
     .await;
     assert_eq!(mem_err.unwrap_err(), AnalyticsError::MemoryLimit);
 
-    // 10. Concurrent snapshot assembly while exporting/committing remains consistent.
+    // 10. Concurrent snapshot assembly + truthful completeness under in-flight STAGED/PUBLISHED/new-commit.
+    let ctx_d = seed_test_tenant(&runtime_pool, "v2-df-d").await;
+    seed_captured_payment_with_refund(&runtime_pool, &pay_repo, &ctx_d, "d1", 12_000, 0).await;
+    let d_staged = export_repo
+        .extract_and_stage_batch(&ctx_d, ExportDataset::FactPaymentIntent, &cfg)
+        .await
+        .expect("stage d")
+        .expect("d staged");
+    // While STAGED (not yet PUBLISHED), snapshot must be Partial.
+    let (d_partial_snap, _) = assemble_authorized_snapshot(
+        &export_repo,
+        ctx_d,
+        snap_id,
+        &[ExportDataset::FactPaymentIntent],
+        &storage.0,
+    )
+    .await
+    .expect("d partial");
+    assert_eq!(d_partial_snap.completeness, Completeness::Partial);
+
+    // Concurrent lease-generation race: bump lease generation while stale worker attempts fenced receipt.
+    let race_input = ValidatedFileReceiptInput {
+        batch_id: d_staged.batch_id,
+        file_uri: "file:///tmp/unused.parquet".to_owned(),
+        file_sha256: "b".repeat(64),
+        file_size_bytes: 128,
+        row_count: d_staged.row_count,
+        currency_sums: d_staged.currency_sums.clone(),
+        canonical_rows_sha256: d_staged.checksum_sha256.clone(),
+    };
+    let (bump_res, race_receipt_res) = tokio::join!(
+        export_repo.bump_lease_generation(&ctx_d, d_staged.batch_id, "winner"),
+        export_repo.record_validated_file_receipt_fenced(&ctx_d, &race_input, 1),
+    );
+    let bumped_gen = bump_res.expect("bump d");
+    assert_eq!(bumped_gen, 2);
+    if race_receipt_res.is_ok() {
+        // Receipt won the race at gen=1 -> VALIDATED batch is preserved, publish directly at gen=2.
+        assert_eq!(
+            export_repo
+                .recover_interrupted_exports(&ctx_d, ExportDataset::FactPaymentIntent)
+                .await
+                .expect("recover d"),
+            0
+        );
+        export_repo
+            .publish_export_manifest_fenced(&ctx_d, d_staged.batch_id, 2)
+            .await
+            .expect("publish d at gen 2");
+    } else {
+        // Bump won the race -> receipt at gen=1 was fenced out; recover & re-export cleanly.
+        assert_eq!(
+            export_repo
+                .recover_interrupted_exports(&ctx_d, ExportDataset::FactPaymentIntent)
+                .await
+                .expect("recover d"),
+            1
+        );
+        export_next_batch_to_parquet(
+            &export_repo,
+            ctx_d,
+            ExportDataset::FactPaymentIntent,
+            &cfg,
+            &storage.0,
+        )
+        .await
+        .expect("export d")
+        .expect("d published");
+        let (d_complete_snap, _) = assemble_authorized_snapshot(
+            &export_repo,
+            ctx_d,
+            snap_id,
+            &[ExportDataset::FactPaymentIntent],
+            &storage.0,
+        )
+        .await
+        .expect("d complete");
+        assert_eq!(d_complete_snap.completeness, Completeness::Complete);
+    }
+
+    // Concurrent snapshot assembly while exporting/committing remains consistent.
     let (s1, s2, _) = tokio::join!(
         assemble_authorized_snapshot(
             &export_repo,

@@ -44,3 +44,9 @@ Measured on ARM64 macOS with Rust 1.100.1 in the release profile.
 | ---: | ---: | ---: | --- | ---: | ---: |
 | 100,000 | 25,856,090 | 114 ms | 44, 46, 61 ms | 46 ms | 2.14M |
 | 1,000,000 | 258,560,900 | 948 ms | 443, 476, 502 ms | 476 ms | 2.10M |
+
+## Remaining scalability limitations
+
+- Snapshot assembly currently loads verified parts for a tenant's requested datasets into bounded in-memory Arrow buffers (`SnapshotAssemblyLimits`: default `100,000` input rows, `16 MiB` input bytes, `64 MiB` assembly memory, `256` parts) and executes DataFusion queries on a single node without disk spilling.
+- Parquet parts are staged on local POSIX storage (`file://` with symlink/traversal checks and directory `fsync`); distributed object storage (S3) and external catalog compaction are deferred.
+- `fact_settlement` and `fact_recon_case` remain gated (`Completeness::Partial` when requested) until settlement and reconciliation tables land.

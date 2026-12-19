@@ -29,6 +29,7 @@ use crate::{
 pub struct SnapshotAssemblyLimits {
     pub max_input_rows: usize,
     pub max_input_bytes: usize,
+    pub max_assembly_bytes: usize,
     pub max_parts: usize,
 }
 
@@ -38,6 +39,7 @@ impl Default for SnapshotAssemblyLimits {
         Self {
             max_input_rows: defaults.input_rows,
             max_input_bytes: defaults.input_bytes,
+            max_assembly_bytes: defaults.memory_bytes,
             max_parts: 256,
         }
     }
@@ -464,6 +466,7 @@ pub async fn assemble_authorized_snapshot_with_limits(
     let mut parts_map: BTreeMap<[u8; 32], Bytes> = BTreeMap::new();
     let mut total_input_rows = 0usize;
     let mut total_input_bytes = 0usize;
+    let mut assembly_memory_bytes = 0usize;
     let mut total_parts = 0usize;
 
     for ds_snap in db_snapshots {
@@ -484,13 +487,20 @@ pub async fn assemble_authorized_snapshot_with_limits(
         let mut part_batches = Vec::new();
         for rec in &ds_snap.published_parts {
             max_as_of = max_as_of.max(rec.as_of_epoch_micros.max(1));
-            let safe_path = validate_safe_storage_file(&rec.file_uri, &canonical_storage)?;
-            let file_bytes = Bytes::from(fs::read(&safe_path).map_err(|_| E::Parquet)?);
+            let (safe_path, pre_read_len) =
+                validate_safe_storage_file(&rec.file_uri, &canonical_storage)?;
+            if pre_read_len > MAX_PART_BYTES {
+                return Err(E::InputLimit);
+            }
             total_input_bytes = total_input_bytes
-                .checked_add(file_bytes.len())
+                .checked_add(pre_read_len)
                 .ok_or(E::InputLimit)?;
             if total_input_bytes > limits.max_input_bytes {
                 return Err(E::InputLimit);
+            }
+            let file_bytes = Bytes::from(fs::read(&safe_path).map_err(|_| E::Parquet)?);
+            if file_bytes.len() != pre_read_len {
+                return Err(E::Manifest);
             }
 
             let actual_sha: [u8; 32] = Sha256::digest(&file_bytes).into();
@@ -521,6 +531,12 @@ pub async fn assemble_authorized_snapshot_with_limits(
                     .ok_or(E::InputLimit)?;
                 if total_input_rows > limits.max_input_rows {
                     return Err(E::InputLimit);
+                }
+                assembly_memory_bytes = assembly_memory_bytes
+                    .checked_add(batch.get_array_memory_size())
+                    .ok_or(E::MemoryLimit)?;
+                if assembly_memory_bytes > limits.max_assembly_bytes {
+                    return Err(E::MemoryLimit);
                 }
                 part_batches.push(batch);
             }
@@ -587,6 +603,7 @@ pub async fn query_authorized_snapshot(
     let assembly_limits = SnapshotAssemblyLimits {
         max_input_rows: limits.input_rows,
         max_input_bytes: limits.input_bytes,
+        max_assembly_bytes: limits.memory_bytes,
         max_parts: 256,
     };
     let (manifest, parts) = assemble_authorized_snapshot_with_limits(
@@ -678,6 +695,7 @@ pub fn compact_latest_revisions_multipart(
     if latest.is_empty() {
         return Ok(Vec::new());
     }
+    drop(seen_revisions);
 
     // Order selected rows deterministically by (batch_idx, row_idx).
     let mut selected: Vec<(usize, usize)> = latest
@@ -727,7 +745,10 @@ pub fn compact_latest_revisions_multipart(
     Ok(out_parts)
 }
 
-fn validate_safe_storage_file(file_uri: &str, canonical_storage: &Path) -> Result<PathBuf, E> {
+fn validate_safe_storage_file(
+    file_uri: &str,
+    canonical_storage: &Path,
+) -> Result<(PathBuf, usize), E> {
     let raw_str = file_uri.strip_prefix("file://").ok_or(E::Manifest)?;
     let raw_path = Path::new(raw_str);
     if raw_path
@@ -740,11 +761,12 @@ fn validate_safe_storage_file(file_uri: &str, canonical_storage: &Path) -> Resul
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(E::Scope);
     }
+    let file_len = usize::try_from(meta.len()).map_err(|_| E::InputLimit)?;
     let canonical_file = fs::canonicalize(raw_path).map_err(|_| E::Manifest)?;
     if !canonical_file.starts_with(canonical_storage) {
         return Err(E::Scope);
     }
-    Ok(canonical_file)
+    Ok((canonical_file, file_len))
 }
 
 fn row_fingerprint(batch: &RecordBatch, row_idx: usize) -> Result<[u8; 32], E> {

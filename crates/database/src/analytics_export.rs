@@ -527,6 +527,16 @@ impl AnalyticsExportRepository {
         ctx: &TenantContext,
         input: &ValidatedFileReceiptInput,
     ) -> Result<ValidatedFileReceipt, DbError> {
+        self.record_validated_file_receipt_inner(ctx, input, None)
+            .await
+    }
+
+    async fn record_validated_file_receipt_inner(
+        &self,
+        ctx: &TenantContext,
+        input: &ValidatedFileReceiptInput,
+        expected_lease_generation: Option<i64>,
+    ) -> Result<ValidatedFileReceipt, DbError> {
         let tenant_uuid = parse_uuid(&ctx.tenant_id().to_string())?;
         let mode_str = ctx.mode().as_str();
         if input.file_uri.trim().is_empty()
@@ -548,7 +558,7 @@ impl AnalyticsExportRepository {
         let mut tx = begin_scoped_tx(&self.pool, ctx).await?;
 
         let batch = sqlx::query(
-            "SELECT dataset, status, row_count, currency_sums_json, checksum_sha256
+            "SELECT dataset, status, row_count, currency_sums_json, checksum_sha256, lease_generation
              FROM app.export_batches
              WHERE id = $1 AND tenant_id = $2 AND mode = $3::app.environment_mode
              FOR UPDATE",
@@ -559,6 +569,15 @@ impl AnalyticsExportRepository {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| DbError::InvalidState("export batch not found".to_owned()))?;
+
+        let actual_gen: i64 = batch.get("lease_generation");
+        if let Some(expected_gen) = expected_lease_generation
+            && actual_gen != expected_gen
+        {
+            return Err(DbError::InvalidState(format!(
+                "stale lease generation: expected {expected_gen}, actual {actual_gen}"
+            )));
+        }
 
         let dataset: String = batch.get("dataset");
         let status: String = batch.get("status");
@@ -677,13 +696,23 @@ impl AnalyticsExportRepository {
         ctx: &TenantContext,
         batch_id: Uuid,
     ) -> Result<PublishedManifest, DbError> {
+        self.publish_export_manifest_inner(ctx, batch_id, None)
+            .await
+    }
+
+    async fn publish_export_manifest_inner(
+        &self,
+        ctx: &TenantContext,
+        batch_id: Uuid,
+        expected_lease_generation: Option<i64>,
+    ) -> Result<PublishedManifest, DbError> {
         let tenant_uuid = parse_uuid(&ctx.tenant_id().to_string())?;
         let mode_str = ctx.mode().as_str();
         let mut tx = begin_scoped_tx(&self.pool, ctx).await?;
 
         let batch = sqlx::query(
             "SELECT dataset, status, window_end_at::text AS window_end_at, window_end_id,
-                    row_count, currency_sums_json, checksum_sha256, batch_seq
+                    row_count, currency_sums_json, checksum_sha256, batch_seq, lease_generation
              FROM app.export_batches
              WHERE id = $1 AND tenant_id = $2 AND mode = $3::app.environment_mode
              FOR UPDATE",
@@ -694,6 +723,15 @@ impl AnalyticsExportRepository {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| DbError::InvalidState("export batch not found".to_owned()))?;
+
+        let actual_gen: i64 = batch.get("lease_generation");
+        if let Some(expected_gen) = expected_lease_generation
+            && actual_gen != expected_gen
+        {
+            return Err(DbError::InvalidState(format!(
+                "stale lease generation: expected {expected_gen}, actual {actual_gen}"
+            )));
+        }
 
         let dataset: String = batch.get("dataset");
         let status: String = batch.get("status");
@@ -961,62 +999,28 @@ impl AnalyticsExportRepository {
         Ok(lease_gen)
     }
 
-    /// Fenced variant of `record_validated_file_receipt` enforcing `lease_generation`.
+    /// Fenced variant of `record_validated_file_receipt` enforcing `lease_generation` atomically
+    /// inside the same `FOR UPDATE` transaction.
     pub async fn record_validated_file_receipt_fenced(
         &self,
         ctx: &TenantContext,
         input: &ValidatedFileReceiptInput,
         expected_lease_generation: i64,
     ) -> Result<ValidatedFileReceipt, DbError> {
-        let tenant_uuid = parse_uuid(&ctx.tenant_id().to_string())?;
-        let mode_str = ctx.mode().as_str();
-        let mut tx = begin_scoped_tx(&self.pool, ctx).await?;
-        let actual_gen: i64 = sqlx::query_scalar(
-            "SELECT lease_generation FROM app.export_batches
-             WHERE id = $1 AND tenant_id = $2 AND mode = $3::app.environment_mode
-             FOR UPDATE",
-        )
-        .bind(input.batch_id)
-        .bind(tenant_uuid)
-        .bind(mode_str)
-        .fetch_one(&mut *tx)
-        .await?;
-        if actual_gen != expected_lease_generation {
-            return Err(DbError::InvalidState(format!(
-                "stale lease generation: expected {expected_lease_generation}, actual {actual_gen}"
-            )));
-        }
-        tx.commit().await?;
-        self.record_validated_file_receipt(ctx, input).await
+        self.record_validated_file_receipt_inner(ctx, input, Some(expected_lease_generation))
+            .await
     }
 
-    /// Fenced variant of `publish_export_manifest` enforcing `lease_generation`.
+    /// Fenced variant of `publish_export_manifest` enforcing `lease_generation` atomically
+    /// inside the same `FOR UPDATE` transaction.
     pub async fn publish_export_manifest_fenced(
         &self,
         ctx: &TenantContext,
         batch_id: Uuid,
         expected_lease_generation: i64,
     ) -> Result<PublishedManifest, DbError> {
-        let tenant_uuid = parse_uuid(&ctx.tenant_id().to_string())?;
-        let mode_str = ctx.mode().as_str();
-        let mut tx = begin_scoped_tx(&self.pool, ctx).await?;
-        let actual_gen: i64 = sqlx::query_scalar(
-            "SELECT lease_generation FROM app.export_batches
-             WHERE id = $1 AND tenant_id = $2 AND mode = $3::app.environment_mode
-             FOR UPDATE",
-        )
-        .bind(batch_id)
-        .bind(tenant_uuid)
-        .bind(mode_str)
-        .fetch_one(&mut *tx)
-        .await?;
-        if actual_gen != expected_lease_generation {
-            return Err(DbError::InvalidState(format!(
-                "stale lease generation: expected {expected_lease_generation}, actual {actual_gen}"
-            )));
-        }
-        tx.commit().await?;
-        self.publish_export_manifest(ctx, batch_id).await
+        self.publish_export_manifest_inner(ctx, batch_id, Some(expected_lease_generation))
+            .await
     }
 
     /// Reads a consistent authorized snapshot view for all requested datasets inside a single
