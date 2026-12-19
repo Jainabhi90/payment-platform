@@ -3,6 +3,7 @@
 
 pub mod export_pipeline;
 pub mod intelligence;
+pub mod intelligence_delivery;
 mod parquet;
 mod query;
 mod schema;

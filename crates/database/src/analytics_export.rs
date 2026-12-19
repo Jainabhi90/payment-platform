@@ -252,6 +252,14 @@ pub struct ValidatedFileReceipt {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrderLifecycleRecord {
+    pub order_id: Uuid,
+    pub status: String,
+    pub created_at_micros: i64,
+    pub expires_at_micros: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthorizedDatasetSnapshot {
     pub dataset: ExportDataset,
     pub is_complete: bool,
@@ -821,7 +829,11 @@ impl AnalyticsExportRepository {
                tenant_id, mode, dataset, batch_id, schema_version, as_of,
                completeness, row_count, currency_sums_json, sha256
              )
-             VALUES ($1, $2::app.environment_mode, $3, $4, '1', $5::timestamptz, 'COMPLETE', $6, $7, $8)
+             VALUES (
+               $1, $2::app.environment_mode, $3, $4, '1',
+               GREATEST(clock_timestamp(), $5::timestamptz + interval '1 microsecond'),
+               'COMPLETE', $6, $7, $8
+             )
              RETURNING id, published_at::text",
         )
         .bind(tenant_uuid)
@@ -1095,6 +1107,92 @@ impl AnalyticsExportRepository {
             is_dataset_complete_in_tx(&mut tx, tenant_uuid, mode_str, dataset, dataset_str).await?;
         tx.commit().await?;
         Ok(complete)
+    }
+
+    /// Reads snapshot-bound attempt latencies (from `app.payment_transitions` DISPATCHED -> SUCCEEDED/FAILED)
+    /// and order lifecycle windows (from `app.orders`) as of `as_of_micros` in a single `REPEATABLE READ` view.
+    /// Never fabricates missing transitions or consent.
+    pub async fn read_snapshot_intelligence_evidence(
+        &self,
+        ctx: &TenantContext,
+        as_of_micros: i64,
+    ) -> Result<(BTreeMap<Uuid, u32>, Vec<OrderLifecycleRecord>), DbError> {
+        let tenant_uuid = parse_uuid(&ctx.tenant_id().to_string())?;
+        let mode_str = ctx.mode().as_str();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+            .bind(ctx.tenant_id().to_string())
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SELECT set_config('app.mode', $1, true)")
+            .bind(mode_str)
+            .execute(&mut *tx)
+            .await?;
+
+        let latency_rows = sqlx::query(
+            "SELECT d.entity_id AS attempt_id,
+                    FLOOR(EXTRACT(EPOCH FROM (t.occurred_at - d.occurred_at)) * 1000)::bigint AS latency_ms
+             FROM app.payment_transitions d
+             JOIN app.payment_transitions t
+               ON t.tenant_id = d.tenant_id
+              AND t.mode = d.mode
+              AND t.entity_type = 'attempt'
+              AND t.entity_id = d.entity_id
+              AND t.to_state IN ('SUCCEEDED', 'FAILED')
+             WHERE d.tenant_id = $1
+               AND d.mode = $2::app.environment_mode
+               AND d.entity_type = 'attempt'
+               AND d.to_state = 'DISPATCHED'
+               AND d.occurred_at <= (timestamptz 'epoch' + ($3::bigint * interval '1 microsecond'))
+               AND t.occurred_at <= (timestamptz 'epoch' + ($3::bigint * interval '1 microsecond'))
+               AND t.occurred_at >= d.occurred_at",
+        )
+        .bind(tenant_uuid)
+        .bind(mode_str)
+        .bind(as_of_micros)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let mut latencies = BTreeMap::new();
+        for r in latency_rows {
+            let attempt_id: Uuid = r.get("attempt_id");
+            let ms: i64 = r.get("latency_ms");
+            if let Ok(ms_u32) = u32::try_from(ms.max(0)) {
+                latencies.insert(attempt_id, ms_u32);
+            }
+        }
+
+        let order_rows = sqlx::query(
+            "SELECT id, status,
+                    FLOOR(EXTRACT(EPOCH FROM created_at) * 1000000)::bigint AS created_micros,
+                    FLOOR(EXTRACT(EPOCH FROM expires_at) * 1000000)::bigint AS expires_micros
+             FROM app.orders
+             WHERE tenant_id = $1
+               AND mode = $2::app.environment_mode
+               AND created_at <= (timestamptz 'epoch' + ($3::bigint * interval '1 microsecond'))
+             ORDER BY created_at ASC, id ASC",
+        )
+        .bind(tenant_uuid)
+        .bind(mode_str)
+        .bind(as_of_micros)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let orders = order_rows
+            .into_iter()
+            .map(|r| OrderLifecycleRecord {
+                order_id: r.get("id"),
+                status: r.get("status"),
+                created_at_micros: r.get("created_micros"),
+                expires_at_micros: r.get("expires_micros"),
+            })
+            .collect();
+
+        tx.commit().await?;
+        Ok((latencies, orders))
     }
 }
 
