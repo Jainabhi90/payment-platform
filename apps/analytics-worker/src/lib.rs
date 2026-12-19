@@ -2,6 +2,7 @@
 //! Authentication, manifest publication and storage access belong to the caller.
 
 pub mod export_pipeline;
+pub mod intelligence;
 mod parquet;
 mod query;
 mod schema;

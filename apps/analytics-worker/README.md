@@ -2,6 +2,8 @@
 
 The worker runs read-only SQL over committed, tenant-scoped snapshot bytes. The export adapter handles extraction, manifest authorization, storage lookup and durable publication.
 
+See [Financial intelligence](FI.md) for FI-01, FI-02, FI-04 and FI-05 definitions and benchmarks.
+
 ## Export adapter handoff
 
 1. Resolve tenant and mode from authenticated request context. In a consistent export view, pin the authorized dataset set, one effective revision per fact ID and a common UTC watermark. Supply the snapshot UUID, watermark in Unix microseconds, completeness, and a positive definition version in the manifest. Provide the query UUID separately.
