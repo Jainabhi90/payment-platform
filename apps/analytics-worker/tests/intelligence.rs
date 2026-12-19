@@ -1,3 +1,5 @@
+#[path = "support/finance_intelligence.rs"]
+mod finance_intelligence;
 #[path = "support/fi_fixture.rs"]
 mod fixture;
 
@@ -568,6 +570,66 @@ async fn stable_settlement_cohorts_do_not_raise_an_alert_and_missing_fees_are_un
     );
     assert_eq!(
         result.anomalies[&Signal::FeeAmount],
-        Evidence::Unavailable(Unavailable::HistoricalFieldMissing)
+        Evidence::Unavailable(Unavailable::DatasetMissing(Dataset::ProcessingCosts))
     );
+}
+
+#[tokio::test]
+async fn an_out_of_window_claim_blocks_both_advisories_for_a_touched_unpaid_order() {
+    use domain::OrderId;
+
+    let mut snapshot = Snapshot::new();
+    snapshot.append(
+        ExportDataset::FactPaymentIntent,
+        &[intent(1, 111, "UNPAID", CURRENT)],
+    );
+    snapshot.append(ExportDataset::FactPaymentAttempt, &[]);
+    snapshot.append(ExportDataset::FactMoneyEvent, &[claim(1, 1, BASELINE)]);
+    snapshot.append(ExportDataset::FactRefund, &[]);
+    let permissions = BTreeMap::from([(
+        id(111),
+        RecoveryPermission {
+            order: OrderWindow {
+                status: OrderStatus::Open,
+                expires_at: 1_800_000_001,
+            },
+            consented: true,
+        },
+    )]);
+    let candidates = [candidate("first", 1), candidate("second", 2)];
+    let policy = policy();
+    let latency = BTreeMap::new();
+    let mut route = routing(&candidates, &policy, &latency);
+    route.request.order_id = OrderId::from_bytes(111_u128.to_be_bytes());
+    let mut req = request();
+    req.routing = Some(route);
+    req.recovery = Some(SnapshotEvidence {
+        scope: scope(),
+        snapshot_id: id(99),
+        as_of: AS_OF,
+        values: &permissions,
+    });
+    let report = evaluate(
+        scope(),
+        id(100),
+        &snapshot.manifest,
+        &snapshot.parts,
+        &req,
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        report.analytics.evidence_claims,
+        Evidence::Observed(Volume::default())
+    );
+    assert_eq!(
+        report.routing,
+        Some(Evidence::Unavailable(Unavailable::OrderBlocked))
+    );
+    let Evidence::Observed(recovery) = report.recovery else {
+        panic!("recovery unavailable")
+    };
+    assert!(recovery.order_ids.is_empty());
+    assert_eq!(recovery.eligible, Volume::default());
 }

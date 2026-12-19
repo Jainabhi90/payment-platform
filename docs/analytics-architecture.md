@@ -23,3 +23,5 @@ PostgreSQL owns authoritative financial truth. **Apache Arrow**, **Apache Parque
 
 - `fact_payment_intent`, `fact_payment_attempt`, `fact_money_event`, `fact_refund`, `fact_settlement`, `fact_recon_case`
 - `dim_provider_policy`, `dim_merchant`, `export_batches` / manifests
+
+The [FI synthetic contracts](../apps/analytics-worker/FI.md#synthetic-finance-source-contracts) add test-mode analytical tables for allocated reconciliation comparisons, observed processing costs and settlement observations. Publication is an adapter responsibility.

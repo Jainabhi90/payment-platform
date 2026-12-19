@@ -2,16 +2,15 @@ use std::{collections::BTreeMap, time::Duration};
 
 use arrow::{
     array::{Array, Decimal128Array, StringArray, TimestampMicrosecondArray},
-    ipc::reader::StreamReader,
     record_batch::RecordBatch,
 };
 use bytes::Bytes;
 use domain::{AttemptStatus, IntentStatus, TenantContext, Uuid};
 use tokio::time::Instant;
 
-use crate::{AnalyticsError as E, Dataset, Limits, SnapshotManifest, query};
+use crate::{AnalyticsError as E, Dataset, Limits, SnapshotManifest, query::visit_query};
 
-use super::Cohort;
+use super::{Cohort, finance::FinanceFacts};
 
 pub(super) struct Intent {
     pub id: Uuid,
@@ -47,8 +46,12 @@ pub(super) struct Refund {
 }
 
 pub(super) struct Settlement {
+    pub id: Uuid,
+    pub provider: String,
+    pub expected: i128,
     pub terminal: bool,
     pub failed: bool,
+    pub paid: bool,
     pub at: i64,
 }
 
@@ -59,6 +62,7 @@ pub(super) struct Facts {
     pub claims: Option<Vec<Claim>>,
     pub refunds: Option<Vec<Refund>>,
     pub settlements: Option<Vec<Settlement>>,
+    pub finance: FinanceFacts,
 }
 
 pub(super) async fn read(
@@ -176,7 +180,7 @@ pub(super) async fn read(
     let settlements = reader
         .project(
             Dataset::Settlements,
-            "SELECT status, created_at FROM fact_settlement",
+            "SELECT status, created_at, settlement_id, provider_key, amount_minor FROM fact_settlement",
             |row| {
                 let status = row.text(0)?;
                 let terminal = match status {
@@ -185,8 +189,12 @@ pub(super) async fn read(
                     _ => return Err(E::Data),
                 };
                 Ok(Settlement {
+                    id: row.id(2)?,
+                    provider: row.text(3)?.into(),
+                    expected: row.money(4)?,
                     terminal,
                     failed: status == "FAILED",
+                    paid: status == "PAID_OUT",
                     at: row.time(1)?,
                 })
             },
@@ -198,10 +206,11 @@ pub(super) async fn read(
         claims,
         refunds,
         settlements,
+        finance: FinanceFacts::read(&mut reader).await?,
     })
 }
 
-struct SourceReader<'a> {
+pub(super) struct SourceReader<'a> {
     scope: TenantContext,
     query_id: Uuid,
     manifest: &'a SnapshotManifest,
@@ -214,7 +223,7 @@ struct SourceReader<'a> {
 }
 
 impl SourceReader<'_> {
-    async fn project<T>(
+    pub(super) async fn project<T>(
         &mut self,
         dataset: Dataset,
         sql: &'static str,
@@ -242,46 +251,57 @@ impl SourceReader<'_> {
                 ))
             })
             .collect::<Result<_, E>>()?;
+        let count = table.parts.iter().try_fold(0usize, |count, part| {
+            count.checked_add(part.row_count).ok_or(E::RowLimit)
+        })?;
+        if count > self.rows_left {
+            return Err(E::RowLimit);
+        }
+        // The projection keeps its input cardinality. Reserve the vector and a bounded allowance
+        // for the largest analytical indexes before opening this scan.
+        let fixed = count
+            .checked_mul(std::mem::size_of::<T>() + 160)
+            .ok_or(E::MemoryLimit)?;
         let memory = self
             .limits
             .memory_bytes
             .checked_sub(self.retained)
+            .and_then(|remaining| remaining.checked_sub(fixed))
             .ok_or(E::MemoryLimit)?;
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(count).map_err(|_| E::MemoryLimit)?;
         let limits = Limits {
             timeout: remaining(self.deadline)?,
             memory_bytes: memory,
-            result_rows: self.rows_left,
+            result_rows: count,
             result_bytes: self.bytes_left,
             ..self.limits
         };
-        let result = query(self.scope, self.query_id, sql, &manifest, &parts, limits).await?;
-        self.rows_left -= result.row_count;
-        self.bytes_left -= result.arrow_ipc.len();
-        // Reserve for decoded facts, variable strings, and the engines' order/cohort indexes.
-        let estimate = result
-            .row_count
-            .checked_mul(256)
-            .and_then(|size| size.checked_add(result.arrow_ipc.len().checked_mul(2)?))
+        let (read, bytes) = visit_query(
+            self.scope,
+            self.query_id,
+            sql,
+            &manifest,
+            &parts,
+            limits,
+            |batch| {
+                for index in 0..batch.num_rows() {
+                    rows.push(convert(Row { batch, index })?);
+                }
+                Ok(())
+            },
+        )
+        .await?;
+        if read != count {
+            return Err(E::Manifest);
+        }
+        self.rows_left -= read;
+        self.bytes_left -= bytes;
+        self.retained = self
+            .retained
+            .checked_add(fixed)
+            .and_then(|retained| retained.checked_add(bytes))
             .ok_or(E::MemoryLimit)?;
-        if estimate > memory {
-            return Err(E::MemoryLimit);
-        }
-        self.retained += estimate;
-        let mut rows = Vec::new();
-        rows.try_reserve_exact(result.row_count)
-            .map_err(|_| E::MemoryLimit)?;
-        let stream = StreamReader::try_new(result.arrow_ipc.as_ref(), None).map_err(|_| E::Data)?;
-        for batch in stream {
-            remaining(self.deadline)?;
-            let batch = batch.map_err(|_| E::Data)?;
-            for index in 0..batch.num_rows() {
-                rows.push(convert(Row {
-                    batch: &batch,
-                    index,
-                })?);
-            }
-            tokio::task::yield_now().await;
-        }
         Ok(Some(rows))
     }
 }
@@ -293,12 +313,24 @@ pub(super) fn remaining(deadline: Instant) -> Result<Duration, E> {
         .ok_or(E::Timeout)
 }
 
-struct Row<'a> {
+pub(super) struct Row<'a> {
     batch: &'a RecordBatch,
     index: usize,
 }
 
 impl Row<'_> {
+    pub(super) fn optional<T>(
+        &self,
+        col: usize,
+        read: impl FnOnce(&Self, usize) -> Result<T, E>,
+    ) -> Result<Option<T>, E> {
+        let array = self.batch.columns().get(col).ok_or(E::Schema)?;
+        if array.is_null(self.index) {
+            Ok(None)
+        } else {
+            read(self, col).map(Some)
+        }
+    }
     fn column<T: Array + 'static>(&self, col: usize) -> Result<&T, E> {
         self.batch
             .columns()
@@ -307,16 +339,16 @@ impl Row<'_> {
             .and_then(|array| array.as_any().downcast_ref::<T>())
             .ok_or(E::Schema)
     }
-    fn id(&self, col: usize) -> Result<Uuid, E> {
+    pub(super) fn id(&self, col: usize) -> Result<Uuid, E> {
         self.text(col)?.parse().map_err(|_| E::Data)
     }
-    fn text(&self, col: usize) -> Result<&str, E> {
+    pub(super) fn text(&self, col: usize) -> Result<&str, E> {
         Ok(self.column::<StringArray>(col)?.value(self.index))
     }
-    fn money(&self, col: usize) -> Result<i128, E> {
+    pub(super) fn money(&self, col: usize) -> Result<i128, E> {
         Ok(self.column::<Decimal128Array>(col)?.value(self.index))
     }
-    fn time(&self, col: usize) -> Result<i64, E> {
+    pub(super) fn time(&self, col: usize) -> Result<i64, E> {
         Ok(self
             .column::<TimestampMicrosecondArray>(col)?
             .value(self.index))

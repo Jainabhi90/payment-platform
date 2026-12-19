@@ -1,9 +1,16 @@
 //! Versioned, read-only FI calculations over authorized analytical snapshots.
 
 mod engines;
+mod finance;
 mod sources;
 
 use std::collections::BTreeMap;
+
+pub use finance::{
+    ClassificationSummary, ComparisonStatus, CostCohort, CostTotals, DelayBucket,
+    ProcessingCostIntelligence, ReconLeg, ReconOutcome, ReconciliationIntelligence,
+    SettlementDetails, SettlementIntelligence, Variance,
+};
 
 use bytes::Bytes;
 use domain::{
@@ -19,7 +26,7 @@ use crate::{
     query::{check_manifest, validate_identity},
 };
 
-pub const FI_DEFINITION_VERSION: u32 = 1;
+pub const FI_DEFINITION_VERSION: u32 = 2;
 pub const ROUTING_MIN_TERMINAL: u64 = 30;
 pub const ROUTING_STRONG_TERMINAL: u64 = 100;
 const MICROS_PER_SECOND: i64 = 1_000_000;
@@ -55,6 +62,7 @@ pub enum Unavailable {
     NoEligibleProvider,
     OrderBlocked,
     RecoveryPolicyMissing,
+    DuplicateEvidence,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -247,6 +255,9 @@ pub struct Report {
     pub anomaly_policy: AnomalyPolicy,
     pub anomalies: BTreeMap<Signal, Evidence<Anomaly>>,
     pub recovery: Evidence<RecoveryAdvice>,
+    pub reconciliation: ReconciliationIntelligence,
+    pub processing_cost: Evidence<ProcessingCostIntelligence>,
+    pub settlement: SettlementIntelligence,
 }
 
 pub async fn evaluate(
@@ -305,15 +316,33 @@ pub async fn evaluate(
         .map(|input| engines::routing(&facts, manifest, request, input))
         .transpose()?;
     checkpoint(deadline).await?;
+    let (processing_cost, fees) =
+        facts
+            .finance
+            .costs(previous, request.window, manifest.completeness)?;
+    checkpoint(deadline).await?;
     let anomalies = engines::anomalies(
         &facts,
         manifest.completeness,
         previous,
         request.window,
         policy,
+        fees,
     )?;
     checkpoint(deadline).await?;
     let recovery = engines::recovery(&facts, manifest, request)?;
+    checkpoint(deadline).await?;
+    let reconciliation =
+        facts
+            .finance
+            .reconciliation(request.window, manifest.as_of, manifest.completeness)?;
+    checkpoint(deadline).await?;
+    let settlement = facts.finance.settlements(
+        facts.settlements.as_deref(),
+        request.window,
+        manifest.as_of,
+        manifest.completeness,
+    )?;
     sources::remaining(deadline)?;
     Ok(Report {
         scope,
@@ -333,6 +362,9 @@ pub async fn evaluate(
         anomaly_policy: policy,
         anomalies,
         recovery,
+        reconciliation,
+        processing_cost,
+        settlement,
     })
 }
 

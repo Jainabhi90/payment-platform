@@ -20,8 +20,9 @@ const WARM_RUNS: usize = 7;
 
 fn synthetic_snapshot(size: u64) -> Snapshot {
     let mut snapshot = Snapshot::new();
-    for start in (1..=size).step_by(usize::try_from(PART_ROWS).unwrap()) {
-        let end = (start + PART_ROWS - 1).min(size);
+    let part_rows = if size > 250_000 { 50_000 } else { PART_ROWS };
+    for start in (1..=size).step_by(usize::try_from(part_rows).unwrap()) {
+        let end = (start + part_rows - 1).min(size);
         let when = |row| if row % 2 == 0 { CURRENT } else { BASELINE };
         let linked_credit = |row| if row % 4 == 0 { row - 1 } else { row };
         let intents = (start..=end)
@@ -91,13 +92,14 @@ async fn measure(total_rows: u64) {
         values: &permissions,
     });
     let rows = usize::try_from(total_rows).unwrap();
+    let large = total_rows == 10_000_000;
     let limits = Limits {
         timeout: Duration::from_secs(120),
         input_bytes: bytes,
         input_rows: rows,
         result_rows: rows,
-        result_bytes: 256 * 1024 * 1024,
-        memory_bytes: 1024 * 1024 * 1024,
+        result_bytes: if large { 3 } else { 1 } * 1024 * 1024 * 1024,
+        memory_bytes: if large { 10 } else { 1 } * 1024 * 1024 * 1024,
     };
     let mut samples = [Duration::ZERO; WARM_RUNS + 1];
     for sample in &mut samples {
@@ -165,7 +167,7 @@ async fn main() {
         .skip(1)
         .map(|size| size.parse().unwrap())
         .collect::<Vec<_>>();
-    assert!(!sizes.is_empty(), "pass 100000 and/or 1000000");
+    assert!(!sizes.is_empty(), "pass 100000, 1000000, or 10000000");
     println!(
         "arch={} os={} debug_assertions={}",
         env::consts::ARCH,
@@ -173,7 +175,7 @@ async fn main() {
         cfg!(debug_assertions)
     );
     for size in sizes {
-        assert!(matches!(size, 100_000 | 1_000_000));
+        assert!(matches!(size, 100_000 | 1_000_000 | 10_000_000));
         measure(size).await;
     }
 }

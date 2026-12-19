@@ -174,6 +174,16 @@ pub(super) fn routing(
                 && (row.status != IntentStatus::Unpaid
                     || row.amount != i128::from(input.request.amount.amount_minor()))
         })
+        || facts
+            .claims
+            .iter()
+            .flatten()
+            .any(|row| order_intents.contains(&row.intent))
+        || facts
+            .refunds
+            .iter()
+            .flatten()
+            .any(|row| order_intents.contains(&row.intent))
         || order_intents.len() > 1
     {
         return Ok(Evidence::Unavailable(Unavailable::OrderBlocked));
@@ -361,6 +371,7 @@ pub(super) fn anomalies(
     baseline: Window,
     current: Window,
     policy: AnomalyPolicy,
+    fees: Evidence<[Observation; 2]>,
 ) -> Result<BTreeMap<Signal, Evidence<Anomaly>>, E> {
     let mut output = BTreeMap::new();
     let mut add = |signal, source: Option<[Observation; 2]>, dataset, is_rate| -> Result<(), E> {
@@ -455,7 +466,12 @@ pub(super) fn anomalies(
     )?;
     output.insert(
         Signal::FeeAmount,
-        Evidence::Unavailable(Unavailable::HistoricalFieldMissing),
+        match fees {
+            Evidence::Unavailable(reason) => Evidence::Unavailable(reason),
+            Evidence::Observed([base, now]) => {
+                evaluate_signal(base, now, policy, Signal::FeeAmount, false)?
+            }
+        },
     );
     Ok(output)
 }
@@ -482,7 +498,8 @@ fn evaluate_signal(
         ratio(delta, denominator)? >= policy.rate_change_bps
     } else {
         let movement = (now.value - base.value).abs();
-        let minimum_delta = if signal == Signal::SuccessfulRefundAmount {
+        let minimum_delta = if matches!(signal, Signal::SuccessfulRefundAmount | Signal::FeeAmount)
+        {
             i128::from(policy.minimum_amount_change_minor)
         } else {
             i128::from(minimum.div_ceil(5))
