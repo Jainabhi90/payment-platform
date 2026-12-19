@@ -24,15 +24,28 @@ pub enum Dataset {
     ProviderPolicies,
     Merchants,
     ExportBatches,
+    ReconComparisons,
+    ProcessingCosts,
+    SettlementObservations,
 }
 
 impl Dataset {
+    pub(crate) const fn synthetic_only(self) -> bool {
+        matches!(
+            self,
+            Self::ReconComparisons | Self::ProcessingCosts | Self::SettlementObservations
+        )
+    }
+
     pub(crate) const fn watermark_column(self) -> &'static str {
         match self {
             Self::PaymentIntents | Self::PaymentAttempts | Self::Refunds => "updated_at",
             Self::MoneyEvents => "claimed_at",
             Self::Settlements | Self::Merchants => "created_at",
             Self::ReconCases => "opened_at",
+            Self::ReconComparisons | Self::ProcessingCosts | Self::SettlementObservations => {
+                "recorded_at"
+            }
             Self::ProviderPolicies => "effective_at",
             Self::ExportBatches => "watermark_at",
         }
@@ -49,6 +62,8 @@ impl Dataset {
             Self::Merchants => Some("merchant_id"),
             Self::ExportBatches => Some("batch_id"),
             Self::ProviderPolicies => None,
+            Self::ReconComparisons | Self::SettlementObservations => Some("observation_id"),
+            Self::ProcessingCosts => Some("cost_id"),
         }
     }
 
@@ -63,6 +78,9 @@ impl Dataset {
             Self::ProviderPolicies => "dim_provider_policy",
             Self::Merchants => "dim_merchant",
             Self::ExportBatches => "export_batches",
+            Self::ReconComparisons => "fact_recon_comparison",
+            Self::ProcessingCosts => "fact_processing_cost",
+            Self::SettlementObservations => "fact_settlement_observation",
         }
     }
 }
@@ -72,13 +90,14 @@ pub fn schema(dataset: Dataset) -> SchemaRef {
     let text = id;
     let version = || Field::new("version", DataType::Int64, false);
     let money = |name, nullable| Field::new(name, MONEY, nullable);
-    let utc = |name: &'static str| {
+    let timestamp = |name: &'static str, nullable| {
         Field::new(
             name,
             DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
-            false,
+            nullable,
         )
     };
+    let utc = |name| timestamp(name, false);
     let mut fields = vec![text("tenant_id"), text("mode")];
     fields.extend(match dataset {
         Dataset::PaymentIntents => vec![
@@ -144,6 +163,48 @@ pub fn schema(dataset: Dataset) -> SchemaRef {
             text("currency"),
             utc("opened_at"),
         ],
+        Dataset::ReconComparisons => vec![
+            id("observation_id"),
+            text("leg"),
+            text("provider_key"),
+            text("account_ref"),
+            id("comparison_id"),
+            Field::new("observed_ref", ID, true),
+            money("expected_minor", true),
+            money("observed_minor", true),
+            text("currency"),
+            timestamp("due_at", true),
+            timestamp("observed_at", true),
+            utc("recorded_at"),
+        ],
+        Dataset::ProcessingCosts => vec![
+            id("cost_id"),
+            id("operation_id"),
+            text("rail"),
+            text("provider_key"),
+            text("account_ref"),
+            text("fee_schedule_version"),
+            money("processed_minor", false),
+            money("fee_minor", false),
+            money("tax_minor", false),
+            text("currency"),
+            utc("recorded_at"),
+        ],
+        Dataset::SettlementObservations => vec![
+            id("observation_id"),
+            id("settlement_id"),
+            text("bank_account_ref"),
+            Field::new("credit_ref", ID, true),
+            money("provider_reported_minor", true),
+            money("bank_credit_minor", true),
+            money("gross_minor", true),
+            money("fee_minor", true),
+            money("tax_minor", true),
+            text("currency"),
+            timestamp("due_at", true),
+            timestamp("credited_at", true),
+            utc("recorded_at"),
+        ],
         Dataset::ProviderPolicies => vec![
             text("provider_key"),
             text("policy_version"),
@@ -192,6 +253,9 @@ pub fn validate_batch(
     dataset: Dataset,
     batch: &RecordBatch,
 ) -> Result<Totals, E> {
+    if dataset.synthetic_only() && !scope.is_test() {
+        return Err(E::Scope);
+    }
     if batch.schema() != schema(dataset) {
         return Err(E::Schema);
     }

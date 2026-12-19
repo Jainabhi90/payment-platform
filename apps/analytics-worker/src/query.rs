@@ -156,25 +156,95 @@ pub async fn query(
     parts: &BTreeMap<[u8; 32], Bytes>,
     limits: Limits,
 ) -> Result<QueryResult, E> {
-    if limits.timeout.is_zero() {
-        return Err(E::Timeout);
-    }
-    let deadline = Instant::now()
-        .checked_add(limits.timeout)
-        .ok_or(E::Timeout)?;
-    let guard = CancelOnDrop(QueryBudget {
-        deadline,
-        cancelled: Arc::new(AtomicBool::new(false)),
-    });
-    timeout_at(
-        deadline,
-        run(scope, query_id, sql, manifest, parts, limits, &guard.0),
-    )
+    let guard = query_budget(limits.timeout)?;
+    timeout_at(guard.0.deadline, async {
+        let Prepared { stream, pool } =
+            prepare(scope, query_id, sql, manifest, parts, limits, &guard.0).await?;
+        let mut output = Output {
+            bytes: Vec::new(),
+            maximum: limits.result_bytes,
+            charge: MemoryConsumer::new("analytics result IPC").register(&pool),
+            error: None,
+        };
+        let result = write_results(stream, &mut output, limits.result_rows, &guard.0).await;
+        if let Some(err) = output.error {
+            return Err(err);
+        }
+        Ok(QueryResult {
+            metadata: QueryMetadata {
+                query_id,
+                snapshot_id: manifest.snapshot_id,
+                as_of: manifest.as_of,
+                completeness: manifest.completeness,
+                definition_version: manifest.definition_version,
+            },
+            row_count: result?,
+            arrow_ipc: Bytes::from(output.bytes),
+        })
+    })
     .await
     .map_err(|_| E::Timeout)?
 }
 
-async fn run(
+fn query_budget(timeout: Duration) -> Result<CancelOnDrop, E> {
+    if timeout.is_zero() {
+        return Err(E::Timeout);
+    }
+    Ok(CancelOnDrop(QueryBudget {
+        deadline: Instant::now().checked_add(timeout).ok_or(E::Timeout)?,
+        cancelled: Arc::new(AtomicBool::new(false)),
+    }))
+}
+
+struct Prepared {
+    stream: SendableRecordBatchStream,
+    pool: Arc<dyn MemoryPool>,
+}
+
+/// Internal projection consumer. It shares plan validation and execution limits with public SQL.
+/// The byte cap covers decoded buffers rather than IPC, since these batches stay in-process.
+pub(crate) async fn visit_query(
+    scope: TenantContext,
+    query_id: Uuid,
+    sql: &'static str,
+    manifest: &SnapshotManifest,
+    parts: &BTreeMap<[u8; 32], Bytes>,
+    limits: Limits,
+    mut visit: impl FnMut(&RecordBatch) -> Result<(), E>,
+) -> Result<(usize, usize), E> {
+    let guard = query_budget(limits.timeout)?;
+    timeout_at(guard.0.deadline, async {
+        let Prepared { mut stream, pool } =
+            prepare(scope, query_id, sql, manifest, parts, limits, &guard.0).await?;
+        let charge = MemoryConsumer::new("FI projected facts").register(&pool);
+        let mut rows = 0usize;
+        let mut bytes = 0usize;
+        while let Some(batch) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+            guard.0.check()?;
+            let batch = batch.map_err(execution_error)?;
+            rows = rows
+                .checked_add(batch.num_rows())
+                .filter(|rows| *rows <= limits.result_rows)
+                .ok_or(E::RowLimit)?;
+            let size = batch.get_array_memory_size();
+            bytes = bytes
+                .checked_add(size)
+                .filter(|bytes| *bytes <= limits.result_bytes)
+                .ok_or(E::ByteLimit)?;
+            // The caller reserves fixed row storage before planning. Charge projected buffers
+            // as a conservative upper bound on additional retained values.
+            charge.try_grow(size).map_err(execution_error)?;
+            visit(&batch)?;
+            tokio::task::yield_now().await;
+        }
+        guard.0.check()?;
+        Ok((rows, bytes))
+    })
+    .await
+    .map_err(|_| E::Timeout)?
+}
+
+async fn prepare(
     scope: TenantContext,
     query_id: Uuid,
     sql: &str,
@@ -182,17 +252,8 @@ async fn run(
     parts: &BTreeMap<[u8; 32], Bytes>,
     limits: Limits,
     budget: &QueryBudget,
-) -> Result<QueryResult, E> {
-    if scope != manifest.scope {
-        return Err(E::Scope);
-    }
-    if query_id.is_nil()
-        || manifest.snapshot_id.is_nil()
-        || manifest.as_of <= 0
-        || manifest.definition_version == 0
-    {
-        return Err(E::Manifest);
-    }
+) -> Result<Prepared, E> {
+    validate_identity(scope, query_id, manifest)?;
     let (names, input_size) = check_manifest(manifest, parts, limits)?;
     let parsed = parse(sql, &names)?;
     budget.check()?;
@@ -275,36 +336,33 @@ async fn run(
     })
     .await
     .map_err(|_| E::QueryFailed)??;
-    let mut output = Output {
-        bytes: Vec::new(),
-        maximum: limits.result_bytes,
-        charge: MemoryConsumer::new("analytics result IPC").register(&pool),
-        error: None,
-    };
-    let result = write_results(stream, &mut output, limits.result_rows, budget).await;
-    if let Some(err) = output.error {
-        return Err(err);
-    }
-    let row_count = result?;
-    Ok(QueryResult {
-        metadata: QueryMetadata {
-            query_id,
-            snapshot_id: manifest.snapshot_id,
-            as_of: manifest.as_of,
-            completeness: manifest.completeness,
-            definition_version: manifest.definition_version,
-        },
-        row_count,
-        arrow_ipc: Bytes::from(output.bytes),
-    })
+    Ok(Prepared { stream, pool })
 }
 
-fn check_manifest(
+pub(crate) fn validate_identity(
+    scope: TenantContext,
+    query_id: Uuid,
+    manifest: &SnapshotManifest,
+) -> Result<(), E> {
+    if scope != manifest.scope {
+        return Err(E::Scope);
+    }
+    if query_id.is_nil()
+        || manifest.snapshot_id.is_nil()
+        || manifest.as_of <= 0
+        || manifest.definition_version == 0
+    {
+        return Err(E::Manifest);
+    }
+    Ok(())
+}
+
+pub(crate) fn check_manifest(
     manifest: &SnapshotManifest,
     bytes: &BTreeMap<[u8; 32], Bytes>,
     limits: Limits,
 ) -> Result<(BTreeSet<&'static str>, usize), E> {
-    if manifest.datasets.is_empty() || manifest.datasets.len() > 9 || bytes.len() > MAX_PARTS {
+    if manifest.datasets.is_empty() || bytes.len() > MAX_PARTS {
         return Err(E::Manifest);
     }
     let mut names = BTreeSet::new();
@@ -312,6 +370,9 @@ fn check_manifest(
     let mut rows = 0usize;
     let mut size = 0usize;
     for table in &manifest.datasets {
+        if table.dataset.synthetic_only() && !manifest.scope.is_test() {
+            return Err(E::Scope);
+        }
         if table.schema_version != SCHEMA_VERSION || !names.insert(table.dataset.name()) {
             return Err(E::Manifest);
         }

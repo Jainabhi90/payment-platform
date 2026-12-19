@@ -12,8 +12,8 @@ use arrow::datatypes::UInt32Type;
 use arrow::record_batch::RecordBatch;
 use bytes::Bytes;
 use database::{
-    AnalyticsExportRepository, ExportDataset, ExportedFactRow, ExtractBatchConfig,
-    PublishedManifest, ValidatedFileReceiptInput,
+    AnalyticsExportRepository, AuthorizedDatasetSnapshot, ExportDataset, ExportedFactRow,
+    ExtractBatchConfig, OrderLifecycleRecord, PublishedManifest, ValidatedFileReceiptInput,
 };
 use domain::{TenantContext, Uuid};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -459,8 +459,64 @@ pub async fn assemble_authorized_snapshot_with_limits(
         .read_authorized_snapshot(&ctx, requested)
         .await
         .map_err(|_| E::Data)?;
+    assemble_from_db_snapshots(
+        ctx,
+        snapshot_id,
+        requested.len(),
+        db_snapshots,
+        &canonical_storage,
+        limits,
+    )
+}
 
-    let mut all_complete = !requested.is_empty();
+/// Assembles a consistent `SnapshotManifest` AND snapshot-bound supplementary evidence
+/// (`attempt_latencies_ms`, `orders`) from ONE single `REPEATABLE READ` PostgreSQL view.
+pub async fn assemble_authorized_snapshot_with_evidence(
+    repo: &AnalyticsExportRepository,
+    ctx: TenantContext,
+    snapshot_id: Uuid,
+    requested: &[ExportDataset],
+    storage_dir: &Path,
+    limits: SnapshotAssemblyLimits,
+) -> Result<
+    (
+        SnapshotManifest,
+        BTreeMap<[u8; 32], Bytes>,
+        BTreeMap<sqlx::types::Uuid, u32>,
+        Vec<OrderLifecycleRecord>,
+    ),
+    E,
+> {
+    let canonical_storage = fs::canonicalize(storage_dir).map_err(|_| E::Manifest)?;
+    let snap_ev = repo
+        .read_authorized_snapshot_with_evidence(&ctx, requested)
+        .await
+        .map_err(|_| E::Data)?;
+    let (manifest, parts) = assemble_from_db_snapshots(
+        ctx,
+        snapshot_id,
+        requested.len(),
+        snap_ev.datasets,
+        &canonical_storage,
+        limits,
+    )?;
+    Ok((
+        manifest,
+        parts,
+        snap_ev.attempt_latencies_ms,
+        snap_ev.orders,
+    ))
+}
+
+fn assemble_from_db_snapshots(
+    ctx: TenantContext,
+    snapshot_id: Uuid,
+    requested_count: usize,
+    db_snapshots: Vec<AuthorizedDatasetSnapshot>,
+    canonical_storage: &Path,
+    limits: SnapshotAssemblyLimits,
+) -> Result<(SnapshotManifest, BTreeMap<[u8; 32], Bytes>), E> {
+    let mut all_complete = requested_count > 0;
     let mut max_as_of = 1_i64;
     let mut datasets = Vec::new();
     let mut parts_map: BTreeMap<[u8; 32], Bytes> = BTreeMap::new();
@@ -488,7 +544,7 @@ pub async fn assemble_authorized_snapshot_with_limits(
         for rec in &ds_snap.published_parts {
             max_as_of = max_as_of.max(rec.as_of_epoch_micros.max(1));
             let (safe_path, pre_read_len) =
-                validate_safe_storage_file(&rec.file_uri, &canonical_storage)?;
+                validate_safe_storage_file(&rec.file_uri, canonical_storage)?;
             if pre_read_len > MAX_PART_BYTES {
                 return Err(E::InputLimit);
             }
