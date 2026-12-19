@@ -252,6 +252,14 @@ pub struct ValidatedFileReceipt {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizedDatasetSnapshot {
+    pub dataset: ExportDataset,
+    pub is_complete: bool,
+    pub published_parts: Vec<PublishedPartRecord>,
+    pub checkpoint_watermark_micros: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublishedManifest {
     pub manifest: ExportManifestDto,
     pub batch_id: Uuid,
@@ -282,9 +290,9 @@ impl AnalyticsExportRepository {
         cfg: &ExtractBatchConfig,
     ) -> Result<Option<ExportedFactBatch>, DbError> {
         let dataset_str = dataset.as_str()?;
-        if cfg.max_rows <= 0 || cfg.max_rows > 10_000 {
+        if cfg.max_rows <= 0 || cfg.max_rows > 100_000 {
             return Err(DbError::InvalidState(
-                "max_rows must be between 1 and 10000".to_owned(),
+                "max_rows must be between 1 and 100000".to_owned(),
             ));
         }
         if cfg.lease_seconds <= 0 || cfg.lease_owner.trim().is_empty() {
@@ -523,7 +531,12 @@ impl AnalyticsExportRepository {
         let mode_str = ctx.mode().as_str();
         if input.file_uri.trim().is_empty()
             || input.file_sha256.len() != 64
+            || !input.file_sha256.bytes().all(|b| b.is_ascii_hexdigit())
             || input.canonical_rows_sha256.len() != 64
+            || !input
+                .canonical_rows_sha256
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit())
             || input.file_size_bytes < 0
         {
             return Err(DbError::InvalidState(
@@ -1006,6 +1019,72 @@ impl AnalyticsExportRepository {
         self.publish_export_manifest(ctx, batch_id).await
     }
 
+    /// Reads a consistent authorized snapshot view for all requested datasets inside a single
+    /// `REPEATABLE READ` PostgreSQL transaction so completeness, watermarks, and published parts
+    /// are pinned to the exact same database snapshot under concurrent commits and exports.
+    pub async fn read_authorized_snapshot(
+        &self,
+        ctx: &TenantContext,
+        datasets: &[ExportDataset],
+    ) -> Result<Vec<AuthorizedDatasetSnapshot>, DbError> {
+        let tenant_uuid = parse_uuid(&ctx.tenant_id().to_string())?;
+        let mode_str = ctx.mode().as_str();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+            .bind(ctx.tenant_id().to_string())
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SELECT set_config('app.mode', $1, true)")
+            .bind(mode_str)
+            .execute(&mut *tx)
+            .await?;
+
+        let mut out = Vec::with_capacity(datasets.len());
+        for &dataset in datasets {
+            let Ok(dataset_str) = dataset.as_str() else {
+                out.push(AuthorizedDatasetSnapshot {
+                    dataset,
+                    is_complete: false,
+                    published_parts: Vec::new(),
+                    checkpoint_watermark_micros: 0,
+                });
+                continue;
+            };
+
+            let published_parts =
+                list_published_parts_in_tx(&mut tx, tenant_uuid, mode_str, dataset_str).await?;
+            let is_complete =
+                is_dataset_complete_in_tx(&mut tx, tenant_uuid, mode_str, dataset, dataset_str)
+                    .await?;
+            let checkpoint_watermark_micros: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(
+                   (SELECT (EXTRACT(EPOCH FROM watermark_at) * 1000000)::bigint
+                    FROM app.export_checkpoints
+                    WHERE tenant_id = $1 AND mode = $2::app.environment_mode AND dataset = $3),
+                   0
+                 )",
+            )
+            .bind(tenant_uuid)
+            .bind(mode_str)
+            .bind(dataset_str)
+            .fetch_one(&mut *tx)
+            .await?;
+
+            out.push(AuthorizedDatasetSnapshot {
+                dataset,
+                is_complete,
+                published_parts,
+                checkpoint_watermark_micros,
+            });
+        }
+
+        tx.commit().await?;
+        Ok(out)
+    }
+
     /// Lists all published Parquet part records for a dataset in deterministic batch_seq order.
     pub async fn list_published_parts(
         &self,
@@ -1016,40 +1095,9 @@ impl AnalyticsExportRepository {
         let tenant_uuid = parse_uuid(&ctx.tenant_id().to_string())?;
         let mode_str = ctx.mode().as_str();
         let mut tx = begin_scoped_tx(&self.pool, ctx).await?;
-
-        let rows = sqlx::query(
-            "SELECT m.id AS manifest_id, m.batch_id, r.file_uri, r.file_sha256,
-                    r.row_count, r.currency_sums_json, r.canonical_rows_sha256,
-                    (EXTRACT(EPOCH FROM m.as_of) * 1000000)::bigint AS as_of_micros
-             FROM app.export_manifests m
-             JOIN app.export_file_receipts r
-               ON r.batch_id = m.batch_id AND r.tenant_id = m.tenant_id AND r.mode = m.mode
-             JOIN app.export_batches b
-               ON b.id = m.batch_id AND b.tenant_id = m.tenant_id AND b.mode = m.mode
-             WHERE m.tenant_id = $1 AND m.mode = $2::app.environment_mode AND m.dataset = $3
-               AND b.status = 'PUBLISHED'
-             ORDER BY b.batch_seq ASC, m.published_at ASC",
-        )
-        .bind(tenant_uuid)
-        .bind(mode_str)
-        .bind(dataset_str)
-        .fetch_all(&mut *tx)
-        .await?;
+        let parts = list_published_parts_in_tx(&mut tx, tenant_uuid, mode_str, dataset_str).await?;
         tx.commit().await?;
-
-        Ok(rows
-            .into_iter()
-            .map(|r| PublishedPartRecord {
-                batch_id: r.get("batch_id"),
-                manifest_id: r.get("manifest_id"),
-                file_uri: r.get("file_uri"),
-                file_sha256: r.get("file_sha256"),
-                row_count: r.get("row_count"),
-                currency_sums_json: r.get("currency_sums_json"),
-                canonical_rows_sha256: r.get("canonical_rows_sha256"),
-                as_of_epoch_micros: r.get("as_of_micros"),
-            })
-            .collect())
+        Ok(parts)
     }
 
     /// Returns true ONLY when zero unexported committed facts and zero non-published batches remain.
@@ -1065,46 +1113,93 @@ impl AnalyticsExportRepository {
         let tenant_uuid = parse_uuid(&ctx.tenant_id().to_string())?;
         let mode_str = ctx.mode().as_str();
         let mut tx = begin_scoped_tx(&self.pool, ctx).await?;
+        let complete =
+            is_dataset_complete_in_tx(&mut tx, tenant_uuid, mode_str, dataset, dataset_str).await?;
+        tx.commit().await?;
+        Ok(complete)
+    }
+}
 
-        let has_inflight: bool = sqlx::query_scalar(
-            "SELECT EXISTS (
-               SELECT 1 FROM app.export_batches
-               WHERE tenant_id = $1 AND mode = $2::app.environment_mode AND dataset = $3
-                 AND status IN ('CLAIMED', 'STAGED', 'VALIDATED')
-             )",
-        )
-        .bind(tenant_uuid)
-        .bind(mode_str)
-        .bind(dataset_str)
-        .fetch_one(&mut *tx)
-        .await?;
+async fn list_published_parts_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant_uuid: Uuid,
+    mode_str: &str,
+    dataset_str: &str,
+) -> Result<Vec<PublishedPartRecord>, DbError> {
+    let rows = sqlx::query(
+        "SELECT m.id AS manifest_id, m.batch_id, r.file_uri, r.file_sha256,
+                r.row_count, r.currency_sums_json, r.canonical_rows_sha256,
+                (EXTRACT(EPOCH FROM m.as_of) * 1000000)::bigint AS as_of_micros
+         FROM app.export_manifests m
+         JOIN app.export_file_receipts r
+           ON r.batch_id = m.batch_id AND r.tenant_id = m.tenant_id AND r.mode = m.mode
+         JOIN app.export_batches b
+           ON b.id = m.batch_id AND b.tenant_id = m.tenant_id AND b.mode = m.mode
+         WHERE m.tenant_id = $1 AND m.mode = $2::app.environment_mode AND m.dataset = $3
+           AND b.status = 'PUBLISHED'
+         ORDER BY b.batch_seq ASC, m.published_at ASC",
+    )
+    .bind(tenant_uuid)
+    .bind(mode_str)
+    .bind(dataset_str)
+    .fetch_all(&mut **tx)
+    .await?;
 
-        if has_inflight {
-            tx.commit().await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| PublishedPartRecord {
+            batch_id: r.get("batch_id"),
+            manifest_id: r.get("manifest_id"),
+            file_uri: r.get("file_uri"),
+            file_sha256: r.get("file_sha256"),
+            row_count: r.get("row_count"),
+            currency_sums_json: r.get("currency_sums_json"),
+            canonical_rows_sha256: r.get("canonical_rows_sha256"),
+            as_of_epoch_micros: r.get("as_of_micros"),
+        })
+        .collect())
+}
+
+async fn is_dataset_complete_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant_uuid: Uuid,
+    mode_str: &str,
+    dataset: ExportDataset,
+    dataset_str: &str,
+) -> Result<bool, DbError> {
+    let has_inflight: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+           SELECT 1 FROM app.export_batches
+           WHERE tenant_id = $1 AND mode = $2::app.environment_mode AND dataset = $3
+             AND status IN ('CLAIMED', 'STAGED', 'VALIDATED')
+         )",
+    )
+    .bind(tenant_uuid)
+    .bind(mode_str)
+    .bind(dataset_str)
+    .fetch_one(&mut **tx)
+    .await?;
+
+    if has_inflight {
+        return Ok(false);
+    }
+
+    let remaining = match dataset {
+        ExportDataset::FactPaymentIntent => {
+            fetch_unexported_payment_intents(tx, tenant_uuid, mode_str, 1).await?
+        }
+        ExportDataset::FactPaymentAttempt => {
+            fetch_unexported_payment_attempts(tx, tenant_uuid, mode_str, 1).await?
+        }
+        ExportDataset::FactMoneyEvent => {
+            fetch_unexported_money_events(tx, tenant_uuid, mode_str, 1).await?
+        }
+        ExportDataset::FactRefund => fetch_unexported_refunds(tx, tenant_uuid, mode_str, 1).await?,
+        ExportDataset::FactSettlement | ExportDataset::FactReconCase => {
             return Ok(false);
         }
-
-        let remaining = match dataset {
-            ExportDataset::FactPaymentIntent => {
-                fetch_unexported_payment_intents(&mut tx, tenant_uuid, mode_str, 1).await?
-            }
-            ExportDataset::FactPaymentAttempt => {
-                fetch_unexported_payment_attempts(&mut tx, tenant_uuid, mode_str, 1).await?
-            }
-            ExportDataset::FactMoneyEvent => {
-                fetch_unexported_money_events(&mut tx, tenant_uuid, mode_str, 1).await?
-            }
-            ExportDataset::FactRefund => {
-                fetch_unexported_refunds(&mut tx, tenant_uuid, mode_str, 1).await?
-            }
-            ExportDataset::FactSettlement | ExportDataset::FactReconCase => {
-                tx.commit().await?;
-                return Ok(false);
-            }
-        };
-        tx.commit().await?;
-        Ok(remaining.is_empty())
-    }
+    };
+    Ok(remaining.is_empty())
 }
 
 type FactCandidate = (String, Uuid, i64, ExportedFactRow);

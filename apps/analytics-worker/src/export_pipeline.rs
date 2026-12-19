@@ -3,11 +3,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use arrow::array::{Array, Decimal128Array, Int64Array, StringArray, TimestampMicrosecondArray};
-use arrow::compute::take;
+use arrow::compute::{concat_batches, take};
 use arrow::datatypes::UInt32Type;
 use arrow::record_batch::RecordBatch;
 use bytes::Bytes;
@@ -20,9 +20,28 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    AnalyticsError as E, Completeness, Dataset, DatasetManifest, EncodedPart, Limits, QueryResult,
-    SCHEMA_VERSION, SnapshotManifest, encode_part, query, schema,
+    AnalyticsError as E, Completeness, Dataset, DatasetManifest, EncodedPart, Limits,
+    MAX_PART_BYTES, MAX_PART_ROWS, QueryResult, SCHEMA_VERSION, SnapshotManifest, encode_part,
+    query, schema, validate_batch,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotAssemblyLimits {
+    pub max_input_rows: usize,
+    pub max_input_bytes: usize,
+    pub max_parts: usize,
+}
+
+impl Default for SnapshotAssemblyLimits {
+    fn default() -> Self {
+        let defaults = Limits::default();
+        Self {
+            max_input_rows: defaults.input_rows,
+            max_input_bytes: defaults.input_bytes,
+            max_parts: 256,
+        }
+    }
+}
 
 pub fn to_arrow_dataset(dataset: ExportDataset) -> Result<Dataset, E> {
     match dataset {
@@ -334,7 +353,7 @@ pub fn build_record_batch(
     }
 }
 
-/// Executes one bounded PostgreSQL -> Arrow -> Parquet -> durable receipt -> manifest publish cycle.
+/// Executes one bounded PostgreSQL -> Arrow -> Parquet -> crash-safe sync -> receipt -> manifest publish cycle.
 pub async fn export_next_batch_to_parquet(
     repo: &AnalyticsExportRepository,
     ctx: TenantContext,
@@ -342,6 +361,10 @@ pub async fn export_next_batch_to_parquet(
     cfg: &ExtractBatchConfig,
     storage_dir: &Path,
 ) -> Result<Option<PublishedManifest>, E> {
+    if cfg.max_rows <= 0 || usize::try_from(cfg.max_rows).map_or(true, |r| r > MAX_PART_ROWS) {
+        return Err(E::InputLimit);
+    }
+
     let Some(batch) = repo
         .extract_and_stage_batch(&ctx, dataset, cfg)
         .await
@@ -355,9 +378,8 @@ pub async fn export_next_batch_to_parquet(
     let encoded = encode_part(ctx, arrow_ds, &[record_batch])?;
 
     let part_path = part_file_path(storage_dir, &ctx, arrow_ds, batch.batch_id);
-    if let Some(parent) = part_path.parent() {
-        fs::create_dir_all(parent).map_err(|_| E::Parquet)?;
-    }
+    let parent = part_path.parent().ok_or(E::Parquet)?;
+    fs::create_dir_all(parent).map_err(|_| E::Parquet)?;
     let tmp_path = part_path.with_extension("parquet.tmp");
     {
         let mut f = File::create(&tmp_path).map_err(|_| E::Parquet)?;
@@ -365,6 +387,10 @@ pub async fn export_next_batch_to_parquet(
         f.sync_all().map_err(|_| E::Parquet)?;
     }
     fs::rename(&tmp_path, &part_path).map_err(|_| E::Parquet)?;
+    // Sync directory entry for crash-safe durable rename.
+    File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|_| E::Parquet)?;
 
     // Read back from durable storage and verify SHA-256 before recording receipt.
     let read_back = fs::read(&part_path).map_err(|_| E::Parquet)?;
@@ -395,9 +421,8 @@ pub async fn export_next_batch_to_parquet(
     Ok(Some(published))
 }
 
-/// Assembles a consistent, authorized `SnapshotManifest` + verified Parquet bytes map.
-/// Deduplicates multi-revision facts to latest-revision semantics and NEVER marks an incomplete
-/// or gated dataset `Completeness::Complete`.
+/// Assembles a consistent, authorized `SnapshotManifest` + verified Parquet bytes map
+/// using default assembly budgets.
 pub async fn assemble_authorized_snapshot(
     repo: &AnalyticsExportRepository,
     ctx: TenantContext,
@@ -405,43 +430,69 @@ pub async fn assemble_authorized_snapshot(
     requested: &[ExportDataset],
     storage_dir: &Path,
 ) -> Result<(SnapshotManifest, BTreeMap<[u8; 32], Bytes>), E> {
+    assemble_authorized_snapshot_with_limits(
+        repo,
+        ctx,
+        snapshot_id,
+        requested,
+        storage_dir,
+        SnapshotAssemblyLimits::default(),
+    )
+    .await
+}
+
+/// Assembles a consistent, authorized `SnapshotManifest` pinned to a single `REPEATABLE READ`
+/// database view, with budgeted revision selection, conflict rejection, path safety, and
+/// bounded multipart Parquet output.
+pub async fn assemble_authorized_snapshot_with_limits(
+    repo: &AnalyticsExportRepository,
+    ctx: TenantContext,
+    snapshot_id: Uuid,
+    requested: &[ExportDataset],
+    storage_dir: &Path,
+    limits: SnapshotAssemblyLimits,
+) -> Result<(SnapshotManifest, BTreeMap<[u8; 32], Bytes>), E> {
+    let canonical_storage = fs::canonicalize(storage_dir).map_err(|_| E::Manifest)?;
+    let db_snapshots = repo
+        .read_authorized_snapshot(&ctx, requested)
+        .await
+        .map_err(|_| E::Data)?;
+
     let mut all_complete = !requested.is_empty();
     let mut max_as_of = 1_i64;
     let mut datasets = Vec::new();
     let mut parts_map: BTreeMap<[u8; 32], Bytes> = BTreeMap::new();
-    let canonical_storage = fs::canonicalize(storage_dir).map_err(|_| E::Manifest)?;
+    let mut total_input_rows = 0usize;
+    let mut total_input_bytes = 0usize;
+    let mut total_parts = 0usize;
 
-    for &ds in requested {
-        let Ok(arrow_ds) = to_arrow_dataset(ds) else {
+    for ds_snap in db_snapshots {
+        if !ds_snap.is_complete {
+            all_complete = false;
+        }
+        max_as_of = max_as_of.max(ds_snap.checkpoint_watermark_micros.max(1));
+
+        let Ok(arrow_ds) = to_arrow_dataset(ds_snap.dataset) else {
             all_complete = false;
             continue;
         };
 
-        let ds_complete = repo
-            .is_dataset_complete(&ctx, ds)
-            .await
-            .map_err(|_| E::Data)?;
-        if !ds_complete {
-            all_complete = false;
-        }
-
-        let published = repo
-            .list_published_parts(&ctx, ds)
-            .await
-            .map_err(|_| E::Data)?;
-        if published.is_empty() {
+        if ds_snap.published_parts.is_empty() {
             continue;
         }
 
-        let mut all_batches = Vec::new();
-        for rec in &published {
+        let mut part_batches = Vec::new();
+        for rec in &ds_snap.published_parts {
             max_as_of = max_as_of.max(rec.as_of_epoch_micros.max(1));
-            let raw_path = rec.file_uri.strip_prefix("file://").ok_or(E::Manifest)?;
-            let canonical_file = fs::canonicalize(raw_path).map_err(|_| E::Manifest)?;
-            if !canonical_file.starts_with(&canonical_storage) {
-                return Err(E::Scope);
+            let safe_path = validate_safe_storage_file(&rec.file_uri, &canonical_storage)?;
+            let file_bytes = Bytes::from(fs::read(&safe_path).map_err(|_| E::Parquet)?);
+            total_input_bytes = total_input_bytes
+                .checked_add(file_bytes.len())
+                .ok_or(E::InputLimit)?;
+            if total_input_bytes > limits.max_input_bytes {
+                return Err(E::InputLimit);
             }
-            let file_bytes = Bytes::from(fs::read(&canonical_file).map_err(|_| E::Parquet)?);
+
             let actual_sha: [u8; 32] = Sha256::digest(&file_bytes).into();
             if hex_encode(&actual_sha) != rec.file_sha256 {
                 return Err(E::Manifest);
@@ -464,18 +515,37 @@ pub async fn assemble_authorized_snapshot(
                     .map_err(|_| E::Parquet)?
                     .with_schema(declared_schema.clone())
                     .map_err(|_| E::Schema)?;
-                all_batches.push(batch);
+                validate_batch(ctx, arrow_ds, &batch)?;
+                total_input_rows = total_input_rows
+                    .checked_add(batch.num_rows())
+                    .ok_or(E::InputLimit)?;
+                if total_input_rows > limits.max_input_rows {
+                    return Err(E::InputLimit);
+                }
+                part_batches.push(batch);
             }
         }
 
-        let compacted = compact_latest_revisions(ctx, arrow_ds, &all_batches)?;
-        if compacted.manifest().row_count > 0 {
-            let sha = compacted.manifest().sha256;
-            parts_map.insert(sha, compacted.bytes().clone());
+        let compacted_parts = compact_latest_revisions_multipart(ctx, arrow_ds, &part_batches)?;
+        let mut part_manifests = Vec::with_capacity(compacted_parts.len());
+        for encoded in compacted_parts {
+            if encoded.manifest().row_count == 0 {
+                continue;
+            }
+            total_parts = total_parts.checked_add(1).ok_or(E::InputLimit)?;
+            if total_parts > limits.max_parts {
+                return Err(E::InputLimit);
+            }
+            let sha = encoded.manifest().sha256;
+            part_manifests.push(encoded.manifest().clone());
+            parts_map.insert(sha, encoded.bytes().clone());
+        }
+
+        if !part_manifests.is_empty() {
             datasets.push(DatasetManifest {
                 dataset: arrow_ds,
                 schema_version: SCHEMA_VERSION,
-                parts: vec![compacted.manifest().clone()],
+                parts: part_manifests,
             });
         }
     }
@@ -514,21 +584,33 @@ pub async fn query_authorized_snapshot(
     sql: &str,
     limits: Limits,
 ) -> Result<QueryResult, E> {
-    let (manifest, parts) =
-        assemble_authorized_snapshot(repo, ctx, req.snapshot_id, req.requested, req.storage_dir)
-            .await?;
+    let assembly_limits = SnapshotAssemblyLimits {
+        max_input_rows: limits.input_rows,
+        max_input_bytes: limits.input_bytes,
+        max_parts: 256,
+    };
+    let (manifest, parts) = assemble_authorized_snapshot_with_limits(
+        repo,
+        ctx,
+        req.snapshot_id,
+        req.requested,
+        req.storage_dir,
+        assembly_limits,
+    )
+    .await?;
     query(ctx, query_id, sql, &manifest, &parts, limits).await
 }
 
-fn compact_latest_revisions(
+/// Budgeted revision selection across batches with conflicting duplicate rejection
+/// and bounded multipart Parquet output (`<= MAX_PART_ROWS` and `<= MAX_PART_BYTES` per part).
+pub fn compact_latest_revisions_multipart(
     scope: TenantContext,
     dataset: Dataset,
     batches: &[RecordBatch],
-) -> Result<EncodedPart, E> {
+) -> Result<Vec<EncodedPart>, E> {
     let target_schema = schema(dataset);
-    let combined = arrow::compute::concat_batches(&target_schema, batches).map_err(|_| E::Data)?;
-    if combined.num_rows() == 0 {
-        return encode_part(scope, dataset, &[]);
+    if batches.is_empty() {
+        return Ok(Vec::new());
     }
 
     let id_col_name = match dataset {
@@ -540,52 +622,154 @@ fn compact_latest_revisions(
     };
     let has_version = target_schema.index_of("version").is_ok();
     let id_idx = target_schema.index_of(id_col_name).map_err(|_| E::Schema)?;
-    let id_arr = combined
-        .column(id_idx)
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .ok_or(E::Schema)?;
-
-    let ver_arr = if has_version {
-        let v_idx = target_schema.index_of("version").map_err(|_| E::Schema)?;
-        Some(
-            combined
-                .column(v_idx)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .ok_or(E::Schema)?,
-        )
+    let ver_idx = if has_version {
+        Some(target_schema.index_of("version").map_err(|_| E::Schema)?)
     } else {
         None
     };
 
-    let mut latest: HashMap<&str, (i64, usize)> = HashMap::new();
-    for row_idx in 0..combined.num_rows() {
-        let id = id_arr.value(row_idx);
-        let ver = ver_arr.map_or(1, |v| v.value(row_idx));
-        match latest.get(id) {
-            Some(&(best_ver, _)) if best_ver >= ver => {}
-            _ => {
-                latest.insert(id, (ver, row_idx));
+    // Track (version, batch_idx, row_idx, content_sha256) per entity_id.
+    // Also detect conflicting duplicate (entity_id, version) with different row content.
+    let mut latest: HashMap<String, (i64, usize, usize, [u8; 32])> = HashMap::new();
+    let mut seen_revisions: HashMap<(String, i64), [u8; 32]> = HashMap::new();
+
+    for (batch_idx, batch) in batches.iter().enumerate() {
+        if batch.schema() != target_schema {
+            return Err(E::Schema);
+        }
+        let id_arr = batch
+            .column(id_idx)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or(E::Schema)?;
+        let ver_arr = match ver_idx {
+            Some(vi) => Some(
+                batch
+                    .column(vi)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .ok_or(E::Schema)?,
+            ),
+            None => None,
+        };
+
+        for row_idx in 0..batch.num_rows() {
+            let entity_id = id_arr.value(row_idx).to_owned();
+            let ver = ver_arr.map_or(1, |v| v.value(row_idx));
+            let fp = row_fingerprint(batch, row_idx)?;
+
+            if let Some(prev_fp) = seen_revisions.get(&(entity_id.clone(), ver)) {
+                if prev_fp != &fp {
+                    return Err(E::Data);
+                }
+            } else {
+                seen_revisions.insert((entity_id.clone(), ver), fp);
+            }
+
+            match latest.get(&entity_id) {
+                Some(&(best_ver, _, _, _)) if best_ver >= ver => {}
+                _ => {
+                    latest.insert(entity_id, (ver, batch_idx, row_idx, fp));
+                }
             }
         }
     }
 
-    let mut kept_indices: Vec<u32> = latest
-        .into_values()
-        .filter_map(|(_, idx)| u32::try_from(idx).ok())
-        .collect();
-    kept_indices.sort_unstable();
+    if latest.is_empty() {
+        return Ok(Vec::new());
+    }
 
-    let idx_array = arrow::array::PrimitiveArray::<UInt32Type>::from(kept_indices);
-    let cols = combined
-        .columns()
-        .iter()
-        .map(|col| take(col.as_ref(), &idx_array, None))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| E::Data)?;
-    let compacted = RecordBatch::try_new(target_schema, cols).map_err(|_| E::Schema)?;
-    encode_part(scope, dataset, &[compacted])
+    // Order selected rows deterministically by (batch_idx, row_idx).
+    let mut selected: Vec<(usize, usize)> = latest
+        .into_values()
+        .map(|(_, b_idx, r_idx, _)| (b_idx, r_idx))
+        .collect();
+    selected.sort_unstable();
+
+    // Emit bounded Parquet parts (<= MAX_PART_ROWS rows and <= MAX_PART_BYTES per part).
+    let mut out_parts = Vec::new();
+    let mut chunk_start = 0usize;
+    while chunk_start < selected.len() {
+        let chunk_end = (chunk_start + MAX_PART_ROWS).min(selected.len());
+        let slice = &selected[chunk_start..chunk_end];
+
+        let mut sub_batches = Vec::new();
+        let mut i = 0usize;
+        while i < slice.len() {
+            let batch_idx = slice[i].0;
+            let mut j = i;
+            let mut indices = Vec::new();
+            while j < slice.len() && slice[j].0 == batch_idx {
+                indices.push(u32::try_from(slice[j].1).map_err(|_| E::InputLimit)?);
+                j += 1;
+            }
+            let idx_array = arrow::array::PrimitiveArray::<UInt32Type>::from(indices);
+            let cols = batches[batch_idx]
+                .columns()
+                .iter()
+                .map(|col| take(col.as_ref(), &idx_array, None))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| E::Data)?;
+            sub_batches
+                .push(RecordBatch::try_new(target_schema.clone(), cols).map_err(|_| E::Schema)?);
+            i = j;
+        }
+
+        let chunk_batch = concat_batches(&target_schema, &sub_batches).map_err(|_| E::Data)?;
+        let encoded = encode_part(scope, dataset, &[chunk_batch])?;
+        if encoded.bytes().len() > MAX_PART_BYTES {
+            return Err(E::InputLimit);
+        }
+        out_parts.push(encoded);
+        chunk_start = chunk_end;
+    }
+
+    Ok(out_parts)
+}
+
+fn validate_safe_storage_file(file_uri: &str, canonical_storage: &Path) -> Result<PathBuf, E> {
+    let raw_str = file_uri.strip_prefix("file://").ok_or(E::Manifest)?;
+    let raw_path = Path::new(raw_str);
+    if raw_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(E::Scope);
+    }
+    let meta = fs::symlink_metadata(raw_path).map_err(|_| E::Manifest)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(E::Scope);
+    }
+    let canonical_file = fs::canonicalize(raw_path).map_err(|_| E::Manifest)?;
+    if !canonical_file.starts_with(canonical_storage) {
+        return Err(E::Scope);
+    }
+    Ok(canonical_file)
+}
+
+fn row_fingerprint(batch: &RecordBatch, row_idx: usize) -> Result<[u8; 32], E> {
+    let mut hasher = Sha256::new();
+    for col in batch.columns() {
+        if col.is_null(row_idx) {
+            hasher.update(b"\x00");
+        } else if let Some(arr) = col.as_any().downcast_ref::<StringArray>() {
+            hasher.update(b"\x01");
+            hasher.update(arr.value(row_idx).as_bytes());
+        } else if let Some(arr) = col.as_any().downcast_ref::<Int64Array>() {
+            hasher.update(b"\x02");
+            hasher.update(arr.value(row_idx).to_le_bytes());
+        } else if let Some(arr) = col.as_any().downcast_ref::<Decimal128Array>() {
+            hasher.update(b"\x03");
+            hasher.update(arr.value(row_idx).to_le_bytes());
+        } else if let Some(arr) = col.as_any().downcast_ref::<TimestampMicrosecondArray>() {
+            hasher.update(b"\x04");
+            hasher.update(arr.value(row_idx).to_le_bytes());
+        } else {
+            return Err(E::Schema);
+        }
+        hasher.update(b"|");
+    }
+    Ok(hasher.finalize().into())
 }
 
 fn part_file_path(

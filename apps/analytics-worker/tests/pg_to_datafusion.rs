@@ -3,10 +3,14 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use analytics_worker::export_pipeline::{
-    SnapshotRequest, assemble_authorized_snapshot, export_next_batch_to_parquet,
-    query_authorized_snapshot,
+    SnapshotAssemblyLimits, SnapshotRequest, assemble_authorized_snapshot,
+    assemble_authorized_snapshot_with_limits, build_record_batch,
+    compact_latest_revisions_multipart, export_next_batch_to_parquet, query_authorized_snapshot,
 };
-use analytics_worker::{AnalyticsError, Completeness, Limits};
+use analytics_worker::{
+    AnalyticsError, Completeness, Dataset, DatasetManifest, Limits, MAX_PART_ROWS, SCHEMA_VERSION,
+    SnapshotManifest, query,
+};
 use arrow::array::Decimal128Array;
 use arrow::ipc::reader::StreamReader;
 use contracts::{EventType, PaymentRail};
@@ -618,4 +622,174 @@ async fn pg_to_arrow_parquet_datafusion_end_to_end() {
     )
     .await;
     assert_eq!(corrupt_err.unwrap_err(), AnalyticsError::Manifest);
+
+    // 8. Oversized input budget rejection.
+    let over_err = assemble_authorized_snapshot_with_limits(
+        &export_repo,
+        ctx_a,
+        snap_id,
+        &[ExportDataset::FactPaymentIntent],
+        &storage.0,
+        SnapshotAssemblyLimits {
+            max_input_rows: 1,
+            max_input_bytes: 16 * 1024 * 1024,
+            max_parts: 256,
+        },
+    )
+    .await;
+    assert_eq!(over_err.unwrap_err(), AnalyticsError::InputLimit);
+
+    // 9. Memory limit rejection in DataFusion.
+    let mem_err = query_authorized_snapshot(
+        &export_repo,
+        ctx_a,
+        SnapshotRequest {
+            snapshot_id: snap_id,
+            requested: &[ExportDataset::FactPaymentIntent],
+            storage_dir: &storage.0,
+        },
+        q_id,
+        "SELECT SUM(amount_minor) AS total FROM fact_payment_intent",
+        Limits {
+            memory_bytes: 1024,
+            ..Limits::default()
+        },
+    )
+    .await;
+    assert_eq!(mem_err.unwrap_err(), AnalyticsError::MemoryLimit);
+
+    // 10. Concurrent snapshot assembly while exporting/committing remains consistent.
+    let (s1, s2, _) = tokio::join!(
+        assemble_authorized_snapshot(
+            &export_repo,
+            ctx_a,
+            snap_id,
+            &[ExportDataset::FactPaymentIntent],
+            &storage.0,
+        ),
+        assemble_authorized_snapshot(
+            &export_repo,
+            ctx_a,
+            snap_id,
+            &[ExportDataset::FactPaymentIntent],
+            &storage.0,
+        ),
+        seed_captured_payment_with_refund(&runtime_pool, &pay_repo, &ctx_a, "conc-snap", 5_000, 0),
+    );
+    let (snap1, _) = s1.expect("concurrent snap 1");
+    let (snap2, _) = s2.expect("concurrent snap 2");
+    assert!(!snap1.datasets.is_empty());
+    assert!(!snap2.datasets.is_empty());
+
+    // 11. Unsafe storage path (symlink) rejection.
+    #[cfg(unix)]
+    {
+        let a_parts = export_repo
+            .list_published_parts(&ctx_a, ExportDataset::FactPaymentIntent)
+            .await
+            .expect("list a parts");
+        let real_path = a_parts[0]
+            .file_uri
+            .strip_prefix("file://")
+            .expect("file uri");
+        let real_bytes = fs::read(real_path).expect("read real");
+        let outside_file = storage
+            .0
+            .parent()
+            .expect("parent")
+            .join("outside_symlink_target.parquet");
+        fs::write(&outside_file, &real_bytes).expect("write outside");
+        fs::remove_file(real_path).expect("remove real");
+        std::os::unix::fs::symlink(&outside_file, real_path).expect("symlink");
+
+        let sym_err = assemble_authorized_snapshot(
+            &export_repo,
+            ctx_a,
+            snap_id,
+            &[ExportDataset::FactPaymentIntent],
+            &storage.0,
+        )
+        .await;
+        assert_eq!(sym_err.unwrap_err(), AnalyticsError::Scope);
+        let _ = fs::remove_file(&outside_file);
+    }
+}
+
+#[tokio::test]
+async fn multipart_parquet_exceeding_65536_rows_and_conflicting_revisions() {
+    let scope = TenantContext::new(TenantId::from_bytes([0x44; 16]), EnvironmentMode::Test);
+    let tenant_uuid = Uuid::from_bytes([0x44; 16]);
+    let total_rows = MAX_PART_ROWS + 4_464; // 70,000 rows (> 65,536)
+
+    let mut rows = Vec::with_capacity(total_rows);
+    for i in 0..total_rows {
+        let mut id_bytes = [0u8; 16];
+        id_bytes[8..16].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+        rows.push(database::ExportedFactRow::PaymentIntent {
+            intent_id: Uuid::from_bytes(id_bytes),
+            order_id: Uuid::from_bytes([0x55; 16]),
+            tenant_id: tenant_uuid,
+            mode: "test".to_owned(),
+            status: "PAID".to_owned(),
+            amount_minor: 100,
+            currency: "INR".to_owned(),
+            refunded_minor: 0,
+            reserved_refund_minor: 0,
+            version: 1,
+            updated_at: "2026-12-19 00:00:00+00".to_owned(),
+        });
+    }
+
+    let b1 = build_record_batch(scope, ExportDataset::FactPaymentIntent, &rows[..40_000])
+        .expect("batch 1");
+    let b2 = build_record_batch(scope, ExportDataset::FactPaymentIntent, &rows[40_000..])
+        .expect("batch 2");
+
+    let parts = compact_latest_revisions_multipart(scope, Dataset::PaymentIntents, &[b1, b2])
+        .expect("multipart encode");
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0].manifest().row_count, MAX_PART_ROWS);
+    assert_eq!(parts[1].manifest().row_count, 4_464);
+
+    let mut parts_map = std::collections::BTreeMap::new();
+    let mut manifests = Vec::new();
+    for p in &parts {
+        parts_map.insert(p.manifest().sha256, p.bytes().clone());
+        manifests.push(p.manifest().clone());
+    }
+    let snapshot = SnapshotManifest {
+        scope,
+        snapshot_id: DomainUuid::from_bytes([0x66; 16]),
+        as_of: 1_800_000_000_000_000,
+        completeness: Completeness::Complete,
+        definition_version: SCHEMA_VERSION,
+        datasets: vec![DatasetManifest {
+            dataset: Dataset::PaymentIntents,
+            schema_version: SCHEMA_VERSION,
+            parts: manifests,
+        }],
+    };
+    let res = query(
+        scope,
+        DomainUuid::from_bytes([0x77; 16]),
+        "SELECT SUM(amount_minor) AS total FROM fact_payment_intent",
+        &snapshot,
+        &parts_map,
+        Limits::default(),
+    )
+    .await
+    .expect("query 70k rows");
+    assert_eq!(read_single_decimal_sum(&res.arrow_ipc), 7_000_000);
+
+    // Conflicting duplicate revision (same intent_id + version=1, different amount_minor) must fail.
+    let mut dup_row = rows[0].clone();
+    if let database::ExportedFactRow::PaymentIntent { amount_minor, .. } = &mut dup_row {
+        *amount_minor = 999;
+    }
+    let b_orig =
+        build_record_batch(scope, ExportDataset::FactPaymentIntent, &rows[..1]).expect("orig");
+    let b_conf =
+        build_record_batch(scope, ExportDataset::FactPaymentIntent, &[dup_row]).expect("conf");
+    let err = compact_latest_revisions_multipart(scope, Dataset::PaymentIntents, &[b_orig, b_conf]);
+    assert_eq!(err.unwrap_err(), AnalyticsError::Data);
 }
