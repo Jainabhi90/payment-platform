@@ -183,16 +183,7 @@ async fn run(
     limits: Limits,
     budget: &QueryBudget,
 ) -> Result<QueryResult, E> {
-    if scope != manifest.scope {
-        return Err(E::Scope);
-    }
-    if query_id.is_nil()
-        || manifest.snapshot_id.is_nil()
-        || manifest.as_of <= 0
-        || manifest.definition_version == 0
-    {
-        return Err(E::Manifest);
-    }
+    validate_identity(scope, query_id, manifest)?;
     let (names, input_size) = check_manifest(manifest, parts, limits)?;
     let parsed = parse(sql, &names)?;
     budget.check()?;
@@ -299,7 +290,25 @@ async fn run(
     })
 }
 
-fn check_manifest(
+pub(crate) fn validate_identity(
+    scope: TenantContext,
+    query_id: Uuid,
+    manifest: &SnapshotManifest,
+) -> Result<(), E> {
+    if scope != manifest.scope {
+        return Err(E::Scope);
+    }
+    if query_id.is_nil()
+        || manifest.snapshot_id.is_nil()
+        || manifest.as_of <= 0
+        || manifest.definition_version == 0
+    {
+        return Err(E::Manifest);
+    }
+    Ok(())
+}
+
+pub(crate) fn check_manifest(
     manifest: &SnapshotManifest,
     bytes: &BTreeMap<[u8; 32], Bytes>,
     limits: Limits,
