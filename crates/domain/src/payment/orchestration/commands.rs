@@ -201,13 +201,7 @@ pub(in crate::payment) fn journal_matches(
     amount: crate::Money,
     journal: &JournalEntryInput,
 ) -> bool {
-    if journal.validate().is_err()
-        || journal.journal_id.as_uuid().is_nil()
-        || journal
-            .lines
-            .iter()
-            .any(|line| line.account_id.as_uuid().is_nil())
-    {
+    if journal.validate().is_err() {
         return false;
     }
     let debit_accounts: BTreeSet<_> = journal

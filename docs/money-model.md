@@ -24,6 +24,10 @@ The ledger is a **merchant operations subledger** (explicit book, no custody imp
 6. **Atomic Commit:** Payment `PAID` transition, evidence claim, capture journal, and outbox event commit in one PostgreSQL transaction.
 7. **Rounding:** Defined at fee-line or batch level per versioned fee contract; unavoidable residuals route to an explicit `rounding` account.
 
+### Shared journal input validation
+
+`JournalEntryInput::validate` checks non-nil journal, economic event and posting account IDs, a template version in the positive PostgreSQL `integer` range, and exact balance. Capture and refund reuse this validation before enforcing their verified amount and account rules. The SQLx writer must resolve account records to enforce matching book, tenant, mode and currency, and enforce the scoped posting key in the caller's transaction.
+
 ## 3. Proposed Chart of Accounts (Pending Finance Sign-Off `D04`)
 
 - `provider_receivable`

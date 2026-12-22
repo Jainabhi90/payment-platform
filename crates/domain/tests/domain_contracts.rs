@@ -172,6 +172,32 @@ fn journal_validation_enforces_balance_lines_and_scope() {
     };
     assert_eq!(balanced.validate(), Ok(()));
 
+    let mut invalid = balanced.clone();
+    invalid.journal_id = JournalId::from_bytes([0; 16]);
+    assert_eq!(invalid.validate(), Err(LedgerValidationError::NilJournalId));
+
+    let mut invalid = balanced.clone();
+    invalid.source_event.event_id = EconomicEventId::from_bytes([0; 16]);
+    assert_eq!(
+        invalid.validate(),
+        Err(LedgerValidationError::NilEconomicEventId)
+    );
+
+    let mut invalid = balanced.clone();
+    invalid.lines[1].account_id = AccountId::from_bytes([0; 16]);
+    assert_eq!(invalid.validate(), Err(LedgerValidationError::NilAccountId));
+
+    let mut invalid = balanced.clone();
+    for version in [0, u32::try_from(i32::MAX).unwrap() + 1] {
+        invalid.source_event.template_version = version;
+        assert_eq!(
+            invalid.validate(),
+            Err(LedgerValidationError::InvalidTemplateVersion)
+        );
+    }
+    invalid.source_event.template_version = u32::try_from(i32::MAX).unwrap();
+    assert_eq!(invalid.validate(), Ok(()));
+
     let unbalanced = JournalEntryInput {
         lines: vec![
             JournalLineInput {

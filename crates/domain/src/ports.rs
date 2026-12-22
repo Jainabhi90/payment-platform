@@ -135,6 +135,10 @@ pub struct JournalLineInput {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LedgerValidationError {
+    NilJournalId,
+    NilEconomicEventId,
+    InvalidTemplateVersion,
+    NilAccountId,
     TooFewLines,
     ScopeMismatch,
     CurrencyMismatch,
@@ -146,6 +150,12 @@ pub enum LedgerValidationError {
 impl fmt::Display for LedgerValidationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::NilJournalId => f.write_str("journal ID must be non-nil"),
+            Self::NilEconomicEventId => f.write_str("economic event ID must be non-nil"),
+            Self::InvalidTemplateVersion => {
+                f.write_str("journal template version must be a positive signed 32-bit integer")
+            }
+            Self::NilAccountId => f.write_str("posting account ID must be non-nil"),
             Self::TooFewLines => f.write_str("journal must have at least 2 posting lines"),
             Self::ScopeMismatch => {
                 f.write_str("journal tenant/mode must match source economic event")
@@ -174,13 +184,23 @@ pub struct JournalEntryInput {
 }
 
 impl JournalEntryInput {
-    /// Enforces `LED-01` / `LED-02`: >= 2 lines, scope & currency consistency,
-    /// and `SUM(debits) == SUM(credits)` using checked `i128` arithmetic.
+    /// Validates the posting input's identities, scope, and balanced lines.
+    /// The writer must resolve each account within the journal's tenant, mode, currency and book.
     pub fn validate(&self) -> Result<(), LedgerValidationError> {
         if self.tenant.tenant_id() != self.source_event.tenant_id
             || self.tenant.mode() != self.source_event.mode
         {
             return Err(LedgerValidationError::ScopeMismatch);
+        }
+        if self.journal_id.as_uuid().is_nil() {
+            return Err(LedgerValidationError::NilJournalId);
+        }
+        if self.source_event.event_id.as_uuid().is_nil() {
+            return Err(LedgerValidationError::NilEconomicEventId);
+        }
+        let version = self.source_event.template_version;
+        if version == 0 || i32::try_from(version).is_err() {
+            return Err(LedgerValidationError::InvalidTemplateVersion);
         }
         if self.lines.len() < 2 {
             return Err(LedgerValidationError::TooFewLines);
@@ -189,6 +209,9 @@ impl JournalEntryInput {
         let mut debits: i128 = 0;
         let mut credits: i128 = 0;
         for line in &self.lines {
+            if line.account_id.as_uuid().is_nil() {
+                return Err(LedgerValidationError::NilAccountId);
+            }
             if line.amount.currency() != currency {
                 return Err(LedgerValidationError::CurrencyMismatch);
             }
