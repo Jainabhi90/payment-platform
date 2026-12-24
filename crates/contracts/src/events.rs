@@ -95,6 +95,45 @@ pub fn serialize_refund_event_json(d: &RefundEventData) -> String {
     )
 }
 
+fn event_type_str(t: EventType) -> &'static str {
+    match t {
+        EventType::PaymentProcessing => "payment.processing",
+        EventType::PaymentPaid => "payment.paid",
+        EventType::PaymentFailed => "payment.failed",
+        EventType::PaymentReviewOpened => "payment.review_opened",
+        EventType::RefundUpdated => "refund.updated",
+        EventType::SettlementUpdated => "settlement.updated",
+        EventType::ReconCaseUpdated => "recon.case_updated",
+    }
+}
+
+fn mode_dto_str(m: ModeDto) -> &'static str {
+    match m {
+        ModeDto::Test => "test",
+        ModeDto::Live => "live",
+    }
+}
+
+pub fn serialize_payment_event_envelope_json(e: &EventEnvelope<PaymentEventData>) -> String {
+    use crate::api::json_escape;
+    format!(
+        "{{\"id\":{},\"type\":{},\"schema_version\":{},\"mode\":{},\"tenant_id\":{},\"occurred_at\":{},\"aggregate_id\":{},\"aggregate_version\":{},\"data\":{{\"order_id\":{},\"amount_minor\":{},\"currency\":{},\"status\":{},\"settlement_status\":{}}}}}",
+        json_escape(&e.id),
+        json_escape(event_type_str(e.event_type)),
+        json_escape(&e.schema_version),
+        json_escape(mode_dto_str(e.mode)),
+        json_escape(&e.tenant_id),
+        json_escape(&e.occurred_at),
+        json_escape(&e.aggregate_id),
+        e.aggregate_version,
+        json_escape(&e.data.order_id),
+        json_escape(&e.data.amount_minor),
+        json_escape(&e.data.currency),
+        json_escape(&e.data.status),
+        json_escape(&e.data.settlement_status),
+    )
+}
+
 /// Export manifest contract DTO for committed fact exports.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportManifestDto {

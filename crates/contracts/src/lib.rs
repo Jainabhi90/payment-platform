@@ -11,7 +11,7 @@ pub use api::{
 pub use error::{ErrorBody, ErrorCode, ErrorEnvelope, FieldError};
 pub use events::{
     EventEnvelope, EventType, ExportManifestDto, ModeDto, PaymentEventData, RefundEventData,
-    serialize_refund_event_json,
+    serialize_payment_event_envelope_json, serialize_refund_event_json,
 };
 pub use money::{MoneyDto, MoneyDtoError};
 

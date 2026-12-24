@@ -227,28 +227,51 @@ fn extract_json_str(raw: &str, field: &str) -> String {
     raw[start..end].to_owned()
 }
 
-fn require_disposable_urls() -> Option<(String, String)> {
-    let (admin_url, runtime_url) = match (
-        std::env::var("LEDGER_CORE_TEST_ADMIN_URL"),
-        std::env::var("LEDGER_CORE_TEST_RUNTIME_URL"),
-    ) {
-        (Ok(a), Ok(r)) => (a, r),
-        _ if std::env::var("REQUIRE_LEDGER_CORE_TESTS").is_ok() => {
-            panic!("LEDGER_CORE_TEST_ADMIN_URL and LEDGER_CORE_TEST_RUNTIME_URL must be set");
-        }
-        _ => {
-            eprintln!("LEDGER_CORE_TEST_* not set; skipping outbox_and_commit_pg DB tests");
-            return None;
-        }
-    };
+fn require_runtime_url() -> Option<String> {
+    if let Ok(url) = std::env::var("LEDGER_CORE_TEST_RUNTIME_URL") {
+        let positive_opt_in = std::env::var("LEDGER_CORE_DISPOSABLE_TARGET").as_deref() == Ok("1");
+        validate_disposable_url(&url, positive_opt_in)
+            .expect("fail-closed disposable runtime target guard");
+        return Some(url);
+    }
+    if let Ok(url) = std::env::var("DATABASE_URL") {
+        return Some(url);
+    }
+    if std::env::var("CI").is_ok()
+        || std::env::var("REQUIRE_DB_TESTS").is_ok()
+        || std::env::var("REQUIRE_LEDGER_CORE_TESTS").is_ok()
+    {
+        panic!(
+            "DATABASE_URL or LEDGER_CORE_TEST_RUNTIME_URL must be set when CI, REQUIRE_DB_TESTS, or REQUIRE_LEDGER_CORE_TESTS is enabled"
+        );
+    }
+    eprintln!("DATABASE_URL / LEDGER_CORE_TEST_RUNTIME_URL not set; skipping outbox_and_commit_pg");
+    None
+}
 
-    let positive_opt_in = std::env::var("LEDGER_CORE_DISPOSABLE_TARGET").as_deref() == Ok("1");
-    validate_disposable_url(&admin_url, positive_opt_in)
-        .expect("fail-closed disposable admin target guard");
-    validate_disposable_url(&runtime_url, positive_opt_in)
-        .expect("fail-closed disposable runtime target guard");
-
-    Some((admin_url, runtime_url))
+async fn seed_test_tenant(pool: &PgPool, slug_prefix: &str) -> TenantContext {
+    let mut tx = pool.begin().await.expect("begin seed tenant");
+    let id: Uuid = sqlx::query_scalar("SELECT gen_random_uuid()")
+        .fetch_one(&mut *tx)
+        .await
+        .expect("gen uuid");
+    sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await
+        .expect("set tenant");
+    sqlx::query(
+        "INSERT INTO app.tenants (id, slug, name, status, mode)
+         VALUES ($1, $2 || '-' || replace($1::text, '-', ''), $3, 'active', 'test')",
+    )
+    .bind(id)
+    .bind(slug_prefix)
+    .bind(format!("Test {slug_prefix}"))
+    .execute(&mut *tx)
+    .await
+    .expect("seed tenant");
+    tx.commit().await.expect("commit seed tenant");
+    TenantContext::new(TenantId::from_bytes(*id.as_bytes()), EnvironmentMode::Test)
 }
 
 #[test]
@@ -274,35 +297,15 @@ fn outbox_core_target_guard_fails_closed() {
 
 #[tokio::test]
 async fn sqlx_outbox_delivery_lifecycle_and_rls_acceptance() {
-    let Some((admin_url, runtime_url)) = require_disposable_urls() else {
+    let Some(runtime_url) = require_runtime_url() else {
         return;
     };
-    let admin_pool = PgPool::connect(&admin_url).await.expect("admin pool");
     let runtime_pool = connect_runtime_pool(&runtime_url)
         .await
         .expect("runtime pool");
 
-    let tenant_a = TenantId::from_bytes([0x61; 16]);
-    let tenant_b = TenantId::from_bytes([0x62; 16]);
-    let ctx_a = TenantContext::new(tenant_a, EnvironmentMode::Test);
-    let ctx_b = TenantContext::new(tenant_b, EnvironmentMode::Test);
-
-    for (tid, slug) in [
-        (to_sqlx_uuid(tenant_a.as_uuid()), "outbox-tenant-a"),
-        (to_sqlx_uuid(tenant_b.as_uuid()), "outbox-tenant-b"),
-    ] {
-        sqlx::query(
-            "INSERT INTO app.tenants (id, slug, name, status, mode)
-             VALUES ($1, $2, $3, 'active', 'test')
-             ON CONFLICT (id, mode) DO NOTHING",
-        )
-        .bind(tid)
-        .bind(slug)
-        .bind(slug)
-        .execute(&admin_pool)
-        .await
-        .expect("seed tenant");
-    }
+    let ctx_a = seed_test_tenant(&runtime_pool, "ob-a").await;
+    let ctx_b = seed_test_tenant(&runtime_pool, "ob-b").await;
 
     let outbox = SqlxOutboxRepository::new();
 
@@ -552,25 +555,15 @@ async fn sqlx_outbox_delivery_lifecycle_and_rls_acceptance() {
 
 #[tokio::test]
 async fn execute_payment_commit_with_real_ledger_and_outbox_atomic_acceptance() {
-    let Some((admin_url, runtime_url)) = require_disposable_urls() else {
+    let Some(runtime_url) = require_runtime_url() else {
         return;
     };
-    let admin_pool = PgPool::connect(&admin_url).await.expect("admin pool");
     let runtime_pool = connect_runtime_pool(&runtime_url)
         .await
         .expect("runtime pool");
 
-    let tenant = TenantId::from_bytes([0x71; 16]);
-    let ctx = TenantContext::new(tenant, EnvironmentMode::Test);
-    sqlx::query(
-        "INSERT INTO app.tenants (id, slug, name, status, mode)
-         VALUES ($1, 'commit-atomic-tenant', 'commit-atomic-tenant', 'active', 'test')
-         ON CONFLICT (id, mode) DO NOTHING",
-    )
-    .bind(to_sqlx_uuid(tenant.as_uuid()))
-    .execute(&admin_pool)
-    .await
-    .expect("seed tenant");
+    let ctx = seed_test_tenant(&runtime_pool, "ob-commit").await;
+    let tenant = ctx.tenant_id();
 
     // Seed generic synthetic ledger book & accounts matching worker's build_test_journal IDs
     // (no production chart-of-accounts policy).
@@ -750,6 +743,17 @@ async fn execute_payment_commit_with_real_ledger_and_outbox_atomic_acceptance() 
         .expect("some outbox");
     assert_eq!(claimed.event_type, "payment.paid");
     assert_eq!(claimed.aggregate_id, intent_id);
+    assert!(claimed.payload_json.contains("\"type\":\"payment.paid\""));
+    assert!(claimed.payload_json.contains("\"schema_version\":\"1\""));
+    assert!(claimed.payload_json.contains("\"mode\":\"test\""));
+    assert!(claimed.payload_json.contains("\"amount_minor\":\"42000\""));
+    assert!(claimed.payload_json.contains("\"currency\":\"INR\""));
+    assert!(claimed.payload_json.contains("\"status\":\"PAID\""));
+    assert!(
+        claimed
+            .payload_json
+            .contains("\"settlement_status\":\"EXPECTED\"")
+    );
     assert!(
         outbox_repo
             .mark_dispatched_in_tx(

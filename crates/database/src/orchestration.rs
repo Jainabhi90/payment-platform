@@ -2,7 +2,9 @@
 
 use std::num::NonZeroU64;
 
-use contracts::EventType;
+use contracts::{
+    EventEnvelope, EventType, ModeDto, PaymentEventData, serialize_payment_event_envelope_json,
+};
 use domain::payment::OrderWindow;
 use domain::payment::evidence::{ExpectedInquiry, PaymentIdentity};
 use domain::payment::orchestration::{
@@ -373,7 +375,7 @@ impl PaymentRepository {
 
         // 2. Lock intent row (FOR UPDATE) with exact version CAS
         let intent_row = sqlx::query(
-            "SELECT order_id, status
+            "SELECT order_id, status, amount_minor, currency
              FROM app.payment_intents
              WHERE id = $1 AND version = $2
              FOR UPDATE",
@@ -386,6 +388,8 @@ impl PaymentRepository {
 
         let order_uuid: Uuid = intent_row.try_get("order_id")?;
         let old_intent_status: String = intent_row.try_get("status")?;
+        let intent_amount_minor: i64 = intent_row.try_get("amount_minor")?;
+        let intent_currency: String = intent_row.try_get("currency")?;
 
         // 3. Re-validate the full PaymentCommit against locked DB state & DB clock
         let locked = load_orchestration_context_in_tx(
@@ -564,18 +568,44 @@ impl PaymentRepository {
                 .map_err(|e| DbError::Integration(e.to_string()))?;
         }
 
-        // 8. Atomic outbox event enqueue
+        // 8. Atomic outbox event enqueue (canonical EventEnvelope)
         if let Some(notice) = &commit.outbox {
-            let payload = format!(
-                "{{\"intent_id\":\"{}\",\"attempt_id\":\"{}\",\"operation_id\":\"{}\",\"version\":{}}}",
-                intent_uuid, attempt_uuid, operation_uuid, notice.version
-            );
+            let event_type = EventType::from(notice.notice);
+            let occurred_at = commit
+                .evidence
+                .as_ref()
+                .map(|v| v.evidence().observed_at_rfc3339.clone())
+                .unwrap_or_else(|| format!("epoch:{}", locked.now_sec));
+            let status_str = next_intent_str.unwrap_or(&old_intent_status).to_owned();
+            let settlement_status = if status_str == "PAID" {
+                "EXPECTED"
+            } else {
+                "NOT_APPLICABLE"
+            };
+            let envelope = EventEnvelope {
+                id: format!("evt_{}_{}", intent_uuid, notice.version),
+                event_type,
+                schema_version: "1".to_owned(),
+                mode: ModeDto::from(ctx.mode()),
+                tenant_id: ctx.tenant_id().to_string(),
+                occurred_at,
+                aggregate_id: intent_uuid.to_string(),
+                aggregate_version: notice.version,
+                data: PaymentEventData {
+                    order_id: order_uuid.to_string(),
+                    amount_minor: intent_amount_minor.to_string(),
+                    currency: intent_currency.trim().to_owned(),
+                    status: status_str,
+                    settlement_status: settlement_status.to_owned(),
+                },
+            };
+            let payload = serialize_payment_event_envelope_json(&envelope);
             outbox
                 .enqueue_event(
                     &mut tx,
                     ctx,
-                    EventType::from(notice.notice),
-                    &intent_uuid.to_string(),
+                    event_type,
+                    &envelope.aggregate_id,
                     i64::try_from(notice.version).unwrap_or(1),
                     &payload,
                 )
