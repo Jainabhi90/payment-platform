@@ -46,13 +46,19 @@ impl OutboxEnqueuerPort<Transaction<'static, Postgres>> for MockOutbox {
         &'a self,
         _tx: &'a mut Transaction<'static, Postgres>,
         _ctx: &'a TenantContext,
-        _event_type: EventType,
+        event_type: EventType,
         _aggregate_id: &'a str,
         _aggregate_version: i64,
-        _payload_json: &'a str,
+        payload_json: &'a str,
     ) -> Result<(), PortError> {
         if self.fail.load(Ordering::SeqCst) {
             return Err(PortError::Internal("injected outbox failure".to_owned()));
+        }
+        if event_type == EventType::RefundUpdated {
+            assert!(payload_json.contains("\"type\":\"refund.updated\""));
+            assert!(payload_json.contains("\"schema_version\":\"1\""));
+            assert!(payload_json.contains("\"occurred_at\":\"20"));
+            assert!(payload_json.contains("\"data\":{\"refund_id\":"));
         }
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(())

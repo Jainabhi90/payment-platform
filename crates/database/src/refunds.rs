@@ -4,7 +4,8 @@
 use std::num::NonZeroU64;
 
 use contracts::{
-    EventType, RefundEventData, RefundResponse, serialize_refund_event_json, serialize_refund_json,
+    EventEnvelope, EventType, ModeDto, RefundEventData, RefundResponse, format_unix_secs_rfc3339,
+    serialize_refund_event_envelope_json, serialize_refund_json,
 };
 use domain::payment::evidence::PaymentIdentity;
 use domain::payment::orchestration::{CreditBinding, CreditKey, InquiryProgress};
@@ -813,29 +814,45 @@ impl PaymentRepository {
                 .map_err(|e| DbError::Integration(e.to_string()))?;
         }
 
-        // 7. Atomic outbox enqueue with canonical RefundEventData payload
+        // 7. Atomic outbox enqueue with canonical EventEnvelope<RefundEventData> payload
         if let Some(notice) = commit.outbox() {
-            let payload = serialize_refund_event_json(&RefundEventData {
-                refund_id: refund_uuid.to_string(),
-                intent_id: real_intent_uuid.to_string(),
-                operation_id: operation_uuid.to_string(),
-                provider_key,
-                amount_minor: commit.operation().submission().amount.to_digit_string(),
-                currency: commit
-                    .operation()
-                    .submission()
-                    .amount
-                    .currency()
-                    .code()
-                    .to_owned(),
-                status: refund_status_str(notice.status).to_owned(),
-            });
+            let occurred_at = commit
+                .evidence()
+                .map(|v| v.evidence().observed_at_rfc3339.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format_unix_secs_rfc3339(locked.now_sec));
+            let envelope = EventEnvelope {
+                id: format!("evt_{}_{}", refund_uuid, notice.version),
+                event_type: EventType::RefundUpdated,
+                schema_version: "1".to_owned(),
+                mode: ModeDto::from(ctx.mode()),
+                tenant_id: ctx.tenant_id().to_string(),
+                occurred_at,
+                aggregate_id: refund_uuid.to_string(),
+                aggregate_version: notice.version,
+                data: RefundEventData {
+                    refund_id: refund_uuid.to_string(),
+                    intent_id: real_intent_uuid.to_string(),
+                    operation_id: operation_uuid.to_string(),
+                    provider_key,
+                    amount_minor: commit.operation().submission().amount.to_digit_string(),
+                    currency: commit
+                        .operation()
+                        .submission()
+                        .amount
+                        .currency()
+                        .code()
+                        .to_owned(),
+                    status: refund_status_str(notice.status).to_owned(),
+                },
+            };
+            let payload = serialize_refund_event_envelope_json(&envelope);
             outbox
                 .enqueue_event(
                     &mut tx,
                     ctx,
                     EventType::RefundUpdated,
-                    &refund_uuid.to_string(),
+                    &envelope.aggregate_id,
                     i64::try_from(notice.version).unwrap_or(1),
                     &payload,
                 )

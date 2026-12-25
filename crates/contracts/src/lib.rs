@@ -11,7 +11,8 @@ pub use api::{
 pub use error::{ErrorBody, ErrorCode, ErrorEnvelope, FieldError};
 pub use events::{
     EventEnvelope, EventType, ExportManifestDto, ModeDto, PaymentEventData, RefundEventData,
-    format_unix_secs_rfc3339, serialize_payment_event_envelope_json, serialize_refund_event_json,
+    format_unix_secs_rfc3339, serialize_payment_event_envelope_json,
+    serialize_refund_event_envelope_json, serialize_refund_event_json,
 };
 pub use money::{MoneyDto, MoneyDtoError};
 
@@ -91,5 +92,31 @@ mod tests {
         assert!(json.contains("\"type\":\"payment.failed\""));
         assert!(json.contains("\"occurred_at\":\"2026-12-25T00:00:00Z\""));
         assert!(json.contains("\"settlement_status\":\"NOT_APPLICABLE\""));
+
+        let refund_env = EventEnvelope {
+            id: "evt_ref_1".to_owned(),
+            event_type: EventType::RefundUpdated,
+            schema_version: "1".to_owned(),
+            mode: ModeDto::Test,
+            tenant_id: "ten_1".to_owned(),
+            occurred_at: format_unix_secs_rfc3339(1_798_156_800),
+            aggregate_id: "ref_1".to_owned(),
+            aggregate_version: 3,
+            data: RefundEventData {
+                refund_id: "ref_1".to_owned(),
+                intent_id: "pi_1".to_owned(),
+                operation_id: "op_1".to_owned(),
+                provider_key: "fake_bank_upi_v1".to_owned(),
+                amount_minor: "500".to_owned(),
+                currency: "INR".to_owned(),
+                status: "SUCCEEDED".to_owned(),
+            },
+        };
+        let rjson = serialize_refund_event_envelope_json(&refund_env);
+        assert!(rjson.contains("\"type\":\"refund.updated\""));
+        assert!(rjson.contains("\"schema_version\":\"1\""));
+        assert!(rjson.contains("\"occurred_at\":\"2026-12-25T00:00:00Z\""));
+        assert!(rjson.contains("\"refund_id\":\"ref_1\""));
+        assert!(rjson.contains("\"status\":\"SUCCEEDED\""));
     }
 }

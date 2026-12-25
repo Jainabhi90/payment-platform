@@ -137,10 +137,10 @@ pub fn format_unix_secs_rfc3339(secs: u64) -> String {
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
 }
 
-pub fn serialize_payment_event_envelope_json(e: &EventEnvelope<PaymentEventData>) -> String {
+fn serialize_envelope_with_raw_data_json<T>(e: &EventEnvelope<T>, raw_data_json: &str) -> String {
     use crate::api::json_escape;
     format!(
-        "{{\"id\":{},\"type\":{},\"schema_version\":{},\"mode\":{},\"tenant_id\":{},\"occurred_at\":{},\"aggregate_id\":{},\"aggregate_version\":{},\"data\":{{\"order_id\":{},\"amount_minor\":{},\"currency\":{},\"status\":{},\"settlement_status\":{}}}}}",
+        "{{\"id\":{},\"type\":{},\"schema_version\":{},\"mode\":{},\"tenant_id\":{},\"occurred_at\":{},\"aggregate_id\":{},\"aggregate_version\":{},\"data\":{}}}",
         json_escape(&e.id),
         json_escape(event_type_str(e.event_type)),
         json_escape(&e.schema_version),
@@ -149,12 +149,26 @@ pub fn serialize_payment_event_envelope_json(e: &EventEnvelope<PaymentEventData>
         json_escape(&e.occurred_at),
         json_escape(&e.aggregate_id),
         e.aggregate_version,
+        raw_data_json,
+    )
+}
+
+pub fn serialize_payment_event_envelope_json(e: &EventEnvelope<PaymentEventData>) -> String {
+    use crate::api::json_escape;
+    let data = format!(
+        "{{\"order_id\":{},\"amount_minor\":{},\"currency\":{},\"status\":{},\"settlement_status\":{}}}",
         json_escape(&e.data.order_id),
         json_escape(&e.data.amount_minor),
         json_escape(&e.data.currency),
         json_escape(&e.data.status),
         json_escape(&e.data.settlement_status),
-    )
+    );
+    serialize_envelope_with_raw_data_json(e, &data)
+}
+
+pub fn serialize_refund_event_envelope_json(e: &EventEnvelope<RefundEventData>) -> String {
+    let data = serialize_refund_event_json(&e.data);
+    serialize_envelope_with_raw_data_json(e, &data)
 }
 
 /// Export manifest contract DTO for committed fact exports.
