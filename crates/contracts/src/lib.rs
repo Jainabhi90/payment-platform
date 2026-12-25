@@ -11,7 +11,7 @@ pub use api::{
 pub use error::{ErrorBody, ErrorCode, ErrorEnvelope, FieldError};
 pub use events::{
     EventEnvelope, EventType, ExportManifestDto, ModeDto, PaymentEventData, RefundEventData,
-    serialize_payment_event_envelope_json, serialize_refund_event_json,
+    format_unix_secs_rfc3339, serialize_payment_event_envelope_json, serialize_refund_event_json,
 };
 pub use money::{MoneyDto, MoneyDtoError};
 
@@ -56,5 +56,40 @@ mod tests {
             },
         };
         assert_eq!(evt.aggregate_version, 4);
+    }
+
+    #[test]
+    fn unix_secs_formats_valid_rfc3339_for_all_event_envelopes() {
+        assert_eq!(format_unix_secs_rfc3339(0), "1970-01-01T00:00:00Z");
+        assert_eq!(
+            format_unix_secs_rfc3339(1_709_251_199),
+            "2024-02-29T23:59:59Z"
+        );
+        assert_eq!(
+            format_unix_secs_rfc3339(1_798_156_800),
+            "2026-12-25T00:00:00Z"
+        );
+
+        let failed = EventEnvelope {
+            id: "evt_1".to_owned(),
+            event_type: EventType::PaymentFailed,
+            schema_version: "1".to_owned(),
+            mode: ModeDto::Test,
+            tenant_id: "ten_1".to_owned(),
+            occurred_at: format_unix_secs_rfc3339(1_798_156_800),
+            aggregate_id: "pi_1".to_owned(),
+            aggregate_version: 2,
+            data: PaymentEventData {
+                order_id: "ord_1".to_owned(),
+                amount_minor: "1500".to_owned(),
+                currency: "INR".to_owned(),
+                status: "FAILED".to_owned(),
+                settlement_status: "NOT_APPLICABLE".to_owned(),
+            },
+        };
+        let json = serialize_payment_event_envelope_json(&failed);
+        assert!(json.contains("\"type\":\"payment.failed\""));
+        assert!(json.contains("\"occurred_at\":\"2026-12-25T00:00:00Z\""));
+        assert!(json.contains("\"settlement_status\":\"NOT_APPLICABLE\""));
     }
 }

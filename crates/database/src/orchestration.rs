@@ -3,7 +3,8 @@
 use std::num::NonZeroU64;
 
 use contracts::{
-    EventEnvelope, EventType, ModeDto, PaymentEventData, serialize_payment_event_envelope_json,
+    EventEnvelope, EventType, ModeDto, PaymentEventData, format_unix_secs_rfc3339,
+    serialize_payment_event_envelope_json,
 };
 use domain::payment::OrderWindow;
 use domain::payment::evidence::{ExpectedInquiry, PaymentIdentity};
@@ -575,7 +576,8 @@ impl PaymentRepository {
                 .evidence
                 .as_ref()
                 .map(|v| v.evidence().observed_at_rfc3339.clone())
-                .unwrap_or_else(|| format!("epoch:{}", locked.now_sec));
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format_unix_secs_rfc3339(locked.now_sec));
             let status_str = next_intent_str.unwrap_or(&old_intent_status).to_owned();
             let settlement_status = if status_str == "PAID" {
                 "EXPECTED"

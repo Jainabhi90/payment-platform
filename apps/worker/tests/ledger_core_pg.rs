@@ -243,14 +243,14 @@ async fn canonical_ledger_core_pg_acceptance() {
 
     // 1. Concurrent identical replay returns the same JournalId.
     let ev_1 = EconomicEventIdentity {
-        event_id: EconomicEventId::from_bytes([0xe1; 16]),
+        event_id: EconomicEventId::from_bytes(*derived_uuid(tenant_a.as_uuid(), 21).as_bytes()),
         tenant_id: tenant_a,
         mode: EnvironmentMode::Test,
         kind: EconomicEventKind::PaymentCaptured,
         template_version: 1,
     };
     let entry_1 = JournalEntryInput {
-        journal_id: JournalId::from_bytes([0xf1; 16]),
+        journal_id: JournalId::from_bytes(*derived_uuid(tenant_a.as_uuid(), 31).as_bytes()),
         tenant: ctx_a_test,
         source_event: ev_1,
         lines: vec![
@@ -313,10 +313,12 @@ async fn canonical_ledger_core_pg_acceptance() {
             .await
             .expect("tx cross book");
         let cross_book = JournalEntryInput {
-            journal_id: JournalId::from_bytes([0xf2; 16]),
+            journal_id: JournalId::from_bytes(*derived_uuid(tenant_a.as_uuid(), 32).as_bytes()),
             tenant: ctx_a_test,
             source_event: EconomicEventIdentity {
-                event_id: EconomicEventId::from_bytes([0xe2; 16]),
+                event_id: EconomicEventId::from_bytes(
+                    *derived_uuid(tenant_a.as_uuid(), 22).as_bytes(),
+                ),
                 tenant_id: tenant_a,
                 mode: EnvironmentMode::Test,
                 kind: EconomicEventKind::PaymentCaptured,
@@ -348,10 +350,12 @@ async fn canonical_ledger_core_pg_acceptance() {
             .await
             .expect("tx cross tenant");
         let cross_tenant = JournalEntryInput {
-            journal_id: JournalId::from_bytes([0xf3; 16]),
+            journal_id: JournalId::from_bytes(*derived_uuid(tenant_a.as_uuid(), 33).as_bytes()),
             tenant: ctx_a_test,
             source_event: EconomicEventIdentity {
-                event_id: EconomicEventId::from_bytes([0xe3; 16]),
+                event_id: EconomicEventId::from_bytes(
+                    *derived_uuid(tenant_a.as_uuid(), 23).as_bytes(),
+                ),
                 tenant_id: tenant_a,
                 mode: EnvironmentMode::Test,
                 kind: EconomicEventKind::PaymentCaptured,
@@ -477,7 +481,7 @@ async fn canonical_ledger_core_pg_acceptance() {
         let mut tx_unbal = begin_tx_with_scope(&runtime_pool, &ctx_a_test)
             .await
             .expect("tx unbal");
-        let unbal_jid = Uuid::from_bytes([0xf4; 16]);
+        let unbal_jid = derived_uuid(tenant_a.as_uuid(), 34);
         sqlx::query(
             "INSERT INTO app.ledger_journals
                (id, tenant_id, mode, book_id, currency, event_id, event_kind, template_version, canonical_fingerprint)
@@ -486,7 +490,7 @@ async fn canonical_ledger_core_pg_acceptance() {
         .bind(unbal_jid)
         .bind(to_sqlx_uuid(tenant_a.as_uuid()))
         .bind(book_a1)
-        .bind(Uuid::from_bytes([0xe4; 16]))
+        .bind(derived_uuid(tenant_a.as_uuid(), 24))
         .execute(&mut *tx_unbal)
         .await
         .expect("insert unbal journal");
@@ -514,10 +518,12 @@ async fn canonical_ledger_core_pg_acceptance() {
             .await
             .expect("tx rb");
         let rb_entry = JournalEntryInput {
-            journal_id: JournalId::from_bytes([0xf5; 16]),
+            journal_id: JournalId::from_bytes(*derived_uuid(tenant_a.as_uuid(), 35).as_bytes()),
             tenant: ctx_a_test,
             source_event: EconomicEventIdentity {
-                event_id: EconomicEventId::from_bytes([0xe5; 16]),
+                event_id: EconomicEventId::from_bytes(
+                    *derived_uuid(tenant_a.as_uuid(), 25).as_bytes(),
+                ),
                 tenant_id: tenant_a,
                 mode: EnvironmentMode::Test,
                 kind: EconomicEventKind::PaymentCaptured,

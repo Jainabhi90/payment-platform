@@ -567,7 +567,9 @@ async fn execute_payment_commit_with_real_ledger_and_outbox_atomic_acceptance() 
 
     // Seed generic synthetic ledger book & accounts matching worker's build_test_journal IDs
     // (no production chart-of-accounts policy).
-    let book_id = Uuid::from_bytes([0x81; 16]);
+    let mut book_bytes = *tenant.as_uuid().as_bytes();
+    book_bytes[0] ^= 0x81;
+    let book_id = Uuid::from_bytes(book_bytes);
     let acct_dr = AccountId::from_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
     let acct_cr = AccountId::from_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
     {
@@ -622,12 +624,13 @@ async fn execute_payment_commit_with_real_ledger_and_outbox_atomic_acceptance() 
     .await
     .expect("prepare attempt");
 
+    let credit_id = format!("fake-credit-{}", tenant.as_uuid());
     let worker = PaymentWorker::new(
         repo.clone(),
         TestProvider,
         TestTransport,
         TestAuthenticator {
-            credit_id: "fake-credit-c002d2".to_owned(),
+            credit_id: credit_id.clone(),
             amount_minor: 42_000,
         },
         SqlxLedgerRepository::new(),
@@ -688,7 +691,7 @@ async fn execute_payment_commit_with_real_ledger_and_outbox_atomic_acceptance() 
         TestProvider,
         TestTransport,
         TestAuthenticator {
-            credit_id: "fake-credit-c002d2".to_owned(),
+            credit_id,
             amount_minor: 42_000,
         },
         SqlxLedgerRepository::new(),
@@ -754,6 +757,11 @@ async fn execute_payment_commit_with_real_ledger_and_outbox_atomic_acceptance() 
             .payload_json
             .contains("\"settlement_status\":\"EXPECTED\"")
     );
+    let occurred_at = extract_json_str(&claimed.payload_json, "occurred_at");
+    assert!(
+        is_valid_rfc3339_utc(&occurred_at),
+        "expected RFC3339 occurred_at, got {occurred_at}"
+    );
     assert!(
         outbox_repo
             .mark_dispatched_in_tx(
@@ -765,6 +773,155 @@ async fn execute_payment_commit_with_real_ledger_and_outbox_atomic_acceptance() 
             )
             .await
             .expect("dispatch outbox")
+    );
+    tx_verify.commit().await.expect("commit verify");
+}
+
+fn is_valid_rfc3339_utc(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 20
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[10] == b'T'
+        && b[13] == b':'
+        && b[16] == b':'
+        && b[19] == b'Z'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| matches!(i, 4 | 7 | 10 | 13 | 16 | 19) || c.is_ascii_digit())
+}
+
+struct PendingAuthenticator;
+
+impl InquiryAuthenticator for PendingAuthenticator {
+    fn authenticate(
+        &self,
+        expected: &ExpectedInquiry,
+        _signed_response: &[u8],
+    ) -> Result<InquiryClaims, AuthenticationFailed> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_secs();
+        Ok(InquiryClaims {
+            payment: PaymentIdentity {
+                tenant: expected.payment.tenant,
+                operation_id: expected.payment.operation_id,
+                attempt_id: expected.payment.attempt_id,
+                order_id: expected.payment.order_id,
+                order_reference: expected.payment.order_reference.clone(),
+                beneficiary: expected.payment.beneficiary.clone(),
+            },
+            evidence: NormalizedEvidence {
+                evidence_id: EvidenceId::from_bytes([0x66u8; 16]),
+                provider_credit_id: "pending-no-credit".to_owned(),
+                namespace: expected.namespace.clone(),
+                outcome: NormalizedOutcome::Pending,
+                is_final: false,
+                amount: Money::new(15_000, Currency::Inr).expect("money"),
+                raw_sha256: [0x44u8; 32],
+                raw_code: Some("PENDING".to_owned()),
+                provider_timestamp_rfc3339: None,
+                observed_at_rfc3339: "2026-12-25T00:00:00Z".to_owned(),
+            },
+            source: expected.source.clone(),
+            key_id: expected.key_id.clone(),
+            signed_at: now,
+            currency_code: "INR".to_owned(),
+            definitive_no_credit: false,
+        })
+    }
+}
+
+#[tokio::test]
+async fn execute_payment_commit_without_evidence_emits_rfc3339_envelope() {
+    let Some(runtime_url) = require_runtime_url() else {
+        return;
+    };
+    let runtime_pool = connect_runtime_pool(&runtime_url)
+        .await
+        .expect("runtime pool");
+
+    let ctx = seed_test_tenant(&runtime_pool, "ob-noev").await;
+    let repo = PaymentRepository::new(runtime_pool.clone());
+    let order_res = repo
+        .create_order(
+            &ctx,
+            "idem-ord-noev",
+            "hash-ord-noev",
+            "ord-noev-1",
+            Money::new(15_000, Currency::Inr).expect("15000"),
+        )
+        .await
+        .expect("create order");
+    let intent_id = extract_json_str(&order_res.raw_json, "intent_id");
+    repo.prepare_attempt(
+        &ctx,
+        &intent_id,
+        "idem-att-noev",
+        "hash-att-noev",
+        PaymentRail::UpiIntent,
+        "fake_bank_upi_v1",
+    )
+    .await
+    .expect("prepare attempt");
+
+    let worker = PaymentWorker::new(
+        repo,
+        TestProvider,
+        TestTransport,
+        PendingAuthenticator,
+        SqlxLedgerRepository::new(),
+        SqlxOutboxRepository::new(),
+        WorkerConfig {
+            worker_id: "noev-worker".to_owned(),
+            lease_seconds: 30,
+            inquiry_initial_delay_secs: 1,
+            inquiry_max_delay_secs: 5,
+            inquiry_max_attempts: 1, // Exhausts on 1st non-final inquiry -> ReviewOpened without evidence!
+            inquiry_max_age_secs: 300,
+            inquiry_max_future_skew_secs: 30,
+            load: OrchestrationLoadConfig::default(),
+        },
+    );
+
+    let init_outcome = worker.run_once(&ctx).await.expect("run initiate");
+    assert!(matches!(init_outcome, WorkerRunOutcome::Executed { .. }));
+
+    {
+        let mut tx_due = begin_tx_with_scope(&runtime_pool, &ctx)
+            .await
+            .expect("tx due");
+        sqlx::query("UPDATE app.payment_jobs SET next_run_at = now() WHERE job_kind = 'INQUIRY'")
+            .execute(&mut *tx_due)
+            .await
+            .expect("due now");
+        tx_due.commit().await.expect("commit due");
+    }
+
+    let review_outcome = worker.run_once(&ctx).await.expect("run exhausted inquiry");
+    assert!(matches!(review_outcome, WorkerRunOutcome::Executed { .. }));
+
+    let outbox_repo = SqlxOutboxRepository::new();
+    let mut tx_verify = begin_tx_with_scope(&runtime_pool, &ctx)
+        .await
+        .expect("tx verify");
+    let claimed = outbox_repo
+        .claim_next_in_tx(&mut tx_verify, &ctx, "outbox-dispatcher", 30.0)
+        .await
+        .expect("claim review outbox")
+        .expect("some review outbox");
+    assert_eq!(claimed.event_type, "payment.review_opened");
+    assert_eq!(claimed.aggregate_id, intent_id);
+    assert!(
+        claimed
+            .payload_json
+            .contains("\"settlement_status\":\"NOT_APPLICABLE\"")
+    );
+    let occurred_at = extract_json_str(&claimed.payload_json, "occurred_at");
+    assert!(
+        is_valid_rfc3339_utc(&occurred_at),
+        "expected valid RFC3339 occurred_at on review_opened without evidence, got {occurred_at}"
     );
     tx_verify.commit().await.expect("commit verify");
 }
