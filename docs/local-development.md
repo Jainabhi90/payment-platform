@@ -65,3 +65,10 @@ Run the minimal API skeleton:
 cargo run -p api
 curl http://127.0.0.1:8080/healthz
 ```
+
+Run the standalone sandbox-only fake-bank HTTP simulator (`127.0.0.1:8090`, separate `fake_bank_sandbox` DB on `127.0.0.1:15433` — use a fresh disposable DB per acceptance run and dummy local test keys from `.env.example`):
+```bash
+# Seed dummy accounts in a fresh disposable fake_bank_sandbox, then:
+cargo run --locked -p fake-bank
+# Machine-readable sandbox contract: contracts/openapi/fake-bank-sandbox.yaml
+```

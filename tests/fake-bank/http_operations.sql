@@ -1,4 +1,6 @@
--- Run as migration owner after applying the fake-bank SQLx migrations to a fresh disposable local database.
+-- Run as authorized disposable fixture/migration owner (fakebank_admin in CI, or postgres
+-- locally) on a fresh disposable local database after applying migrations/fake-bank/*.sql.
+-- Rolls back all changes at the end of the script without expanding runtime grants.
 BEGIN;
 INSERT INTO public.bank_virtual_accounts VALUES
     ('00000000-0000-0000-0000-000000000001', 100),
