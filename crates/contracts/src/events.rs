@@ -95,6 +95,82 @@ pub fn serialize_refund_event_json(d: &RefundEventData) -> String {
     )
 }
 
+fn event_type_str(t: EventType) -> &'static str {
+    match t {
+        EventType::PaymentProcessing => "payment.processing",
+        EventType::PaymentPaid => "payment.paid",
+        EventType::PaymentFailed => "payment.failed",
+        EventType::PaymentReviewOpened => "payment.review_opened",
+        EventType::RefundUpdated => "refund.updated",
+        EventType::SettlementUpdated => "settlement.updated",
+        EventType::ReconCaseUpdated => "recon.case_updated",
+    }
+}
+
+fn mode_dto_str(m: ModeDto) -> &'static str {
+    match m {
+        ModeDto::Test => "test",
+        ModeDto::Live => "live",
+    }
+}
+
+/// Formats a UTC UNIX timestamp in seconds as `YYYY-MM-DDTHH:MM:SSZ` (RFC3339).
+pub fn format_unix_secs_rfc3339(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+
+    // Howard Hinnant civil-from-days algorithm (proleptic Gregorian).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+fn serialize_envelope_with_raw_data_json<T>(e: &EventEnvelope<T>, raw_data_json: &str) -> String {
+    use crate::api::json_escape;
+    format!(
+        "{{\"id\":{},\"type\":{},\"schema_version\":{},\"mode\":{},\"tenant_id\":{},\"occurred_at\":{},\"aggregate_id\":{},\"aggregate_version\":{},\"data\":{}}}",
+        json_escape(&e.id),
+        json_escape(event_type_str(e.event_type)),
+        json_escape(&e.schema_version),
+        json_escape(mode_dto_str(e.mode)),
+        json_escape(&e.tenant_id),
+        json_escape(&e.occurred_at),
+        json_escape(&e.aggregate_id),
+        e.aggregate_version,
+        raw_data_json,
+    )
+}
+
+pub fn serialize_payment_event_envelope_json(e: &EventEnvelope<PaymentEventData>) -> String {
+    use crate::api::json_escape;
+    let data = format!(
+        "{{\"order_id\":{},\"amount_minor\":{},\"currency\":{},\"status\":{},\"settlement_status\":{}}}",
+        json_escape(&e.data.order_id),
+        json_escape(&e.data.amount_minor),
+        json_escape(&e.data.currency),
+        json_escape(&e.data.status),
+        json_escape(&e.data.settlement_status),
+    );
+    serialize_envelope_with_raw_data_json(e, &data)
+}
+
+pub fn serialize_refund_event_envelope_json(e: &EventEnvelope<RefundEventData>) -> String {
+    let data = serialize_refund_event_json(&e.data);
+    serialize_envelope_with_raw_data_json(e, &data)
+}
+
 /// Export manifest contract DTO for committed fact exports.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportManifestDto {
