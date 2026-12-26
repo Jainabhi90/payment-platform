@@ -1,0 +1,300 @@
+openapi: 3.1.0
+info:
+  title: Fake Bank Local HTTP Simulator — Sandbox-Only Contract (K-002 / K-002B)
+  version: 0.1.0
+  description: >
+    Standalone sandbox-only HTTP contract for apps/fake-bank (127.0.0.1:8090).
+    Separate from the public gateway API (contracts/openapi/v1-core.yaml).
+    Note: any non-23505 PostgreSQL error (including insufficient-funds check_violation)
+    currently maps to 503 outcome_unavailable (is_final: false) while insufficient-funds
+    outcome policy remains unresolved.
+servers:
+  - url: http://127.0.0.1:8090
+    description: Local sandbox-only fake-bank HTTP process
+paths:
+  /sandbox/v1/transfers:
+    post:
+      summary: Initiate a synthetic sandbox transfer (idempotent by scope + operation_id)
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/FakeBankTimestamp"
+        - $ref: "#/components/parameters/FakeBankSignature"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/InitiateTransferRequest"
+      responses:
+        "200":
+          description: Accepted (non-final acknowledgment; finality requires signed inquiry)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TransferAccepted"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/AuthenticationFailed"
+        "403":
+          $ref: "#/components/responses/ScopeMismatch"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "503":
+          $ref: "#/components/responses/OutcomeUnavailable"
+  /sandbox/v1/transfers/inquiry:
+    post:
+      summary: Fetch HMAC-SHA256 signed inquiry evidence for a synthetic transfer
+      parameters:
+        - $ref: "#/components/parameters/FakeBankTimestamp"
+        - $ref: "#/components/parameters/FakeBankSignature"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/InquireTransferRequest"
+      responses:
+        "200":
+          description: Signed final inquiry evidence
+          headers:
+            x-fake-bank-timestamp:
+              required: true
+              schema:
+                type: string
+            x-fake-bank-signature:
+              required: true
+              schema:
+                type: string
+            x-fake-bank-key-id:
+              required: true
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SignedTransferEvidence"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/AuthenticationFailed"
+        "403":
+          $ref: "#/components/responses/ScopeMismatch"
+        "404":
+          $ref: "#/components/responses/OperationUnknown"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "503":
+          $ref: "#/components/responses/OutcomeUnavailable"
+components:
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema:
+        type: string
+        format: uuid
+        pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    FakeBankTimestamp:
+      name: x-fake-bank-timestamp
+      in: header
+      required: true
+      schema:
+        type: string
+        pattern: "^(0|[1-9][0-9]*)$"
+    FakeBankSignature:
+      name: x-fake-bank-signature
+      in: header
+      required: true
+      schema:
+        type: string
+        pattern: "^[0-9a-fA-F]{64}$"
+  schemas:
+    Scope:
+      type: object
+      additionalProperties: false
+      required: [tenant_id, provider, account_id, mode]
+      properties:
+        tenant_id:
+          type: string
+          format: uuid
+        provider:
+          type: string
+          minLength: 1
+          maxLength: 100
+          pattern: "^[!-~]+$"
+        account_id:
+          type: string
+          format: uuid
+        mode:
+          type: string
+          enum: [test]
+    InitiateTransferRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - scope
+        - operation_id
+        - attempt_id
+        - order_id
+        - order_reference
+        - amount_minor
+        - currency
+      properties:
+        scope:
+          $ref: "#/components/schemas/Scope"
+        operation_id:
+          type: string
+          format: uuid
+        attempt_id:
+          type: string
+          format: uuid
+        order_id:
+          type: string
+          format: uuid
+        order_reference:
+          type: string
+          minLength: 1
+          maxLength: 100
+          pattern: "^[!-~]+$"
+        amount_minor:
+          type: string
+          pattern: "^[1-9][0-9]*$"
+        currency:
+          type: string
+          enum: [INR]
+    InquireTransferRequest:
+      type: object
+      additionalProperties: false
+      required: [scope, operation_id]
+      properties:
+        scope:
+          $ref: "#/components/schemas/Scope"
+        operation_id:
+          type: string
+          format: uuid
+    TransferAccepted:
+      type: object
+      additionalProperties: false
+      required: [operation_id, outcome]
+      properties:
+        operation_id:
+          type: string
+          format: uuid
+        outcome:
+          type: string
+          enum: [accepted]
+    SignedTransferEvidence:
+      type: object
+      additionalProperties: false
+      required:
+        - scope
+        - source
+        - key_id
+        - beneficiary
+        - operation_id
+        - attempt_id
+        - order_id
+        - order_reference
+        - amount_minor
+        - currency
+        - provider_credit_id
+        - signed_at
+        - outcome
+        - is_final
+      properties:
+        scope:
+          $ref: "#/components/schemas/Scope"
+        source:
+          type: string
+          enum: [fake-bank-local]
+        key_id:
+          type: string
+        beneficiary:
+          type: string
+          format: uuid
+        operation_id:
+          type: string
+          format: uuid
+        attempt_id:
+          type: string
+          format: uuid
+        order_id:
+          type: string
+          format: uuid
+        order_reference:
+          type: string
+        amount_minor:
+          type: string
+        currency:
+          type: string
+          enum: [INR]
+        provider_credit_id:
+          type: string
+          format: uuid
+        signed_at:
+          type: integer
+        outcome:
+          type: string
+          enum: [succeeded]
+        is_final:
+          type: boolean
+          enum: [true]
+    FailureEnvelope:
+      type: object
+      required: [code, is_final]
+      properties:
+        code:
+          type: string
+          enum:
+            - invalid_request
+            - authentication_failed
+            - scope_mismatch
+            - idempotency_conflict
+            - operation_unknown
+            - outcome_unavailable
+        is_final:
+          type: boolean
+          enum: [false]
+  responses:
+    InvalidRequest:
+      description: Malformed request, non-INR currency, or Idempotency-Key mismatch
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/FailureEnvelope"
+    AuthenticationFailed:
+      description: Missing/invalid HMAC-SHA256 signature or timestamp outside 300s skew
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/FailureEnvelope"
+    ScopeMismatch:
+      description: Request scope does not match configured server scope
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/FailureEnvelope"
+    IdempotencyConflict:
+      description: Operation ID reused with different transfer details
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/FailureEnvelope"
+    OperationUnknown:
+      description: Operation ID not found in configured scope
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/FailureEnvelope"
+    PayloadTooLarge:
+      description: Request body exceeds DefaultBodyLimit (4096 bytes)
+    OutcomeUnavailable:
+      description: Storage unavailable or unmapped DB constraint error (including insufficient-funds check_violation while policy is unresolved)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/FailureEnvelope"

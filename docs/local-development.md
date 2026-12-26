@@ -65,3 +65,21 @@ Run the minimal API skeleton:
 cargo run -p api
 curl http://127.0.0.1:8080/healthz
 ```
+
+Run the standalone sandbox-only fake-bank HTTP simulator (`127.0.0.1:8090`, separate `fake_bank_sandbox` DB on `127.0.0.1:15433` — use a fresh disposable DB per acceptance run and dummy local test keys from `.env.example`):
+```bash
+# 1. Activate local dummy configuration (never commit .env)
+cp .env.example .env
+set -a && source .env && set +a
+
+# 2. Apply fake-bank migrations and seed synthetic virtual accounts
+sqlx migrate run --source migrations/fake-bank --database-url "$FAKE_BANK_MIGRATION_DATABASE_URL"
+psql "$FAKE_BANK_MIGRATION_DATABASE_URL" -v ON_ERROR_STOP=1 -c \
+  "INSERT INTO public.bank_virtual_accounts (account_id, balance_minor) VALUES
+     ('00000000-0000-0000-0000-000000000003', 100000),
+     ('00000000-0000-0000-0000-000000000002', 0)
+   ON CONFLICT (account_id) DO NOTHING;"
+
+# 3. Start fake-bank (contract: contracts/openapi/fake-bank-sandbox.yaml)
+cargo run --locked -p fake-bank
+```
