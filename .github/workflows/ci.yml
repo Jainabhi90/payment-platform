@@ -149,11 +149,25 @@ jobs:
           FAKE_BANK_DATABASE_URL: postgres://fakebank_app:ci_fb_app_pw@127.0.0.1:15433/fake_bank_sandbox
         run: bash scripts/verify-f0-db.sh
 
+      - name: Seed synthetic fake-bank accounts and run SQL acceptance
+        env:
+          PGPASSWORD_FB: ci_bank_admin_pw
+        run: |
+          PGPASSWORD="$PGPASSWORD_FB" psql -h 127.0.0.1 -p 15433 -U fakebank_admin -d fake_bank_sandbox -v ON_ERROR_STOP=1 -f tests/fake-bank/http_operations.sql
+          PGPASSWORD="$PGPASSWORD_FB" psql -h 127.0.0.1 -p 15433 -U fakebank_admin -d fake_bank_sandbox -v ON_ERROR_STOP=1 <<'SQL'
+            INSERT INTO public.bank_virtual_accounts (account_id, balance_minor) VALUES
+              ('00000000-0000-0000-0000-000000000003', 100),
+              ('00000000-0000-0000-0000-000000000002', 0)
+            ON CONFLICT (account_id) DO NOTHING;
+          SQL
+
       - name: Run Rust PostgreSQL integration tests
         env:
           DATABASE_URL: postgres://gateway_app:ci_gw_app_pw@127.0.0.1:15432/gateway_sandbox
           ANALYTICS_EXPORT_DATABASE_URL: postgres://gateway_exporter:ci_gw_exp_pw@127.0.0.1:15432/gateway_sandbox
+          FAKE_BANK_TEST_DATABASE_URL: postgres://fakebank_app:ci_fb_app_pw@127.0.0.1:15433/fake_bank_sandbox
           REQUIRE_DB_TESTS: "1"
+          REQUIRE_FAKE_BANK_DB_TESTS: "1"
           CARGO_PROFILE_DEV_DEBUG: "0"
           CARGO_INCREMENTAL: "0"
         run: cargo test --workspace --locked
