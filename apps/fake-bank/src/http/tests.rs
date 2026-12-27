@@ -441,10 +441,8 @@ async fn postgres_http_acceptance_and_fail_closed_guard() {
     );
     let insuff_json: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(insuff_json["code"], "insufficient_funds");
-    assert_eq!(insuff_json["operation_id"], json!(op_over));
-    assert_eq!(insuff_json["outcome"], "failed");
-    assert_eq!(insuff_json["is_final"], true);
-    assert_eq!(insuff_json["definitive_no_credit"], true);
+    assert_eq!(insuff_json["is_final"], false);
+    assert!(insuff_json.get("definitive_no_credit").is_none());
 
     let (inq_status, _, _) = read(
         request(

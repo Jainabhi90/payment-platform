@@ -6,8 +6,8 @@ info:
     Standalone sandbox-only HTTP contract for apps/fake-bank (127.0.0.1:8090).
     Separate from the public gateway API (contracts/openapi/v1-core.yaml).
     Note: confirmed virtual-balance insufficiency (`bank_virtual_balance_sufficient`) maps to
-    422 insufficient_funds (is_final: true, definitive_no_credit: true); any other PostgreSQL
-    check violation or error maps to 503 outcome_unavailable (is_final: false).
+    422 insufficient_funds (is_final: false); any other PostgreSQL check violation or error
+    maps to 503 outcome_unavailable (is_final: false). Unsigned HTTP errors carry no finality.
 servers:
   - url: http://127.0.0.1:8090
     description: Local sandbox-only fake-bank HTTP process
@@ -247,28 +247,9 @@ components:
         is_final:
           type: boolean
           enum: [true]
-    InsufficientFundsEnvelope:
-      type: object
-      additionalProperties: false
-      required: [code, operation_id, outcome, is_final, definitive_no_credit]
-      properties:
-        code:
-          type: string
-          enum: [insufficient_funds]
-        operation_id:
-          type: string
-          format: uuid
-        outcome:
-          type: string
-          enum: [failed]
-        is_final:
-          type: boolean
-          enum: [true]
-        definitive_no_credit:
-          type: boolean
-          enum: [true]
     FailureEnvelope:
       type: object
+      additionalProperties: false
       required: [code, is_final]
       properties:
         code:
@@ -278,6 +259,7 @@ components:
             - authentication_failed
             - scope_mismatch
             - idempotency_conflict
+            - insufficient_funds
             - operation_unknown
             - outcome_unavailable
         is_final:
@@ -317,11 +299,11 @@ components:
     PayloadTooLarge:
       description: Request body exceeds DefaultBodyLimit (4096 bytes)
     InsufficientFunds:
-      description: Confirmed virtual-balance insufficiency (`bank_virtual_balance_sufficient`); definitive no-credit failure
+      description: "Confirmed virtual-balance insufficiency (bank_virtual_balance_sufficient); strictly non-final (is_final=false) while durable authenticated rejection policy is pending"
       content:
         application/json:
           schema:
-            $ref: "#/components/schemas/InsufficientFundsEnvelope"
+            $ref: "#/components/schemas/FailureEnvelope"
     OutcomeUnavailable:
       description: Storage unavailable or ambiguous DB constraint error (retryable / unknown)
       content:
