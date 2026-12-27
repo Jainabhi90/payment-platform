@@ -96,17 +96,32 @@ enum Failure {
     Authentication,
     Scope,
     Conflict,
+    InsufficientFunds(Uuid),
     Unknown,
     Unavailable,
 }
 
 impl IntoResponse for Failure {
     fn into_response(self) -> Response {
+        if let Self::InsufficientFunds(operation_id) = self {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({
+                    "code": "insufficient_funds",
+                    "operation_id": operation_id,
+                    "outcome": "failed",
+                    "is_final": true,
+                    "definitive_no_credit": true
+                })),
+            )
+                .into_response();
+        }
         let (status, code) = match self {
             Self::InvalidRequest => (StatusCode::BAD_REQUEST, "invalid_request"),
             Self::Authentication => (StatusCode::UNAUTHORIZED, "authentication_failed"),
             Self::Scope => (StatusCode::FORBIDDEN, "scope_mismatch"),
             Self::Conflict => (StatusCode::CONFLICT, "idempotency_conflict"),
+            Self::InsufficientFunds(_) => unreachable!(),
             Self::Unknown => (StatusCode::NOT_FOUND, "operation_unknown"),
             Self::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "outcome_unavailable"),
         };
@@ -122,6 +137,7 @@ impl From<StoreError> for Failure {
     fn from(error: StoreError) -> Self {
         match error {
             StoreError::Conflict => Self::Conflict,
+            StoreError::InsufficientFunds => Self::Unavailable,
             StoreError::Unavailable => Self::Unavailable,
         }
     }
@@ -165,7 +181,11 @@ async fn initiate<S: Store>(
     };
     app.store
         .initiate(&app.config.scope, app.config.debit_account, &transfer)
-        .await?;
+        .await
+        .map_err(|err| match err {
+            StoreError::InsufficientFunds => Failure::InsufficientFunds(transfer.operation_id),
+            other => Failure::from(other),
+        })?;
     Ok(Json(Acknowledged {
         operation_id: transfer.operation_id,
         outcome: "accepted",
