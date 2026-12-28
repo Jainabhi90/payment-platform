@@ -1,7 +1,9 @@
-//! Bounded CSV & JSON statement-import validation, SHA-256 deduplication, and
+//! Bounded CSV & JSONL statement-import validation, canonical SHA-256 deduplication, and
 //! quarantine foundation (`IMP-01` – `IMP-06`, sandbox `Test`-mode only).
 //!
-//! Performs streaming/bounded parsing without financial ledger posting or external I/O.
+//! **Scope Notice:** Buffers up to `max_bytes <= 1 MiB` in memory (not an unbounded streaming
+//! parser) and checks caller-supplied `seen_hashes` in memory (durable DB batch dedup,
+//! reconciliation matching, and financial ledger posting remain deferred).
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read};
@@ -66,8 +68,8 @@ pub enum ImportRejection {
     InvalidLimits,
     ByteLimitExceeded { max_bytes: usize },
     RecordLimitExceeded { max_records: usize },
-    MalformedHeader(String),
-    Io(String),
+    MalformedHeader,
+    Io,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,7 +92,7 @@ pub struct DuplicateStatementRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuarantinedStatementRow {
     pub row_number: usize,
-    pub reason: String,
+    pub reason: &'static str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,8 +114,11 @@ struct RawStatementRow {
     occurred_at_rfc3339: String,
 }
 
-/// Parses and validates a bounded CSV or JSONL statement stream in `Test` mode,
-/// separating accepted rows, SHA-256 duplicates, and quarantined malformed rows.
+/// Validates a bounded (<= 1 MiB) CSV or JSONL statement payload in `Test` mode,
+/// separating accepted rows, length-prefixed SHA-256 duplicates, and quarantined rows
+/// without echoing untrusted input into quarantine reasons.
+///
+/// `row_number` preserves 1-based physical data record / line provenance.
 pub fn parse_bounded_statement_stream<R: Read>(
     ctx: &TenantContext,
     format: StatementFormat,
@@ -132,12 +137,12 @@ pub fn parse_bounded_statement_stream<R: Read>(
         return Err(ImportRejection::InvalidLimits);
     }
 
-    // Read up to max_bytes + 1 so exceeding the cap fails closed without buffering unbounded input.
+    // Read up to max_bytes + 1 so exceeding the cap fails closed without unbounded buffering.
     let mut bounded = reader.take((limits.max_bytes + 1) as u64);
     let mut buf = Vec::new();
     bounded
         .read_to_end(&mut buf)
-        .map_err(|e| ImportRejection::Io(e.to_string()))?;
+        .map_err(|_| ImportRejection::Io)?;
     if buf.len() > limits.max_bytes {
         return Err(ImportRejection::ByteLimitExceeded {
             max_bytes: limits.max_bytes,
@@ -161,7 +166,7 @@ pub fn parse_bounded_statement_stream<R: Read>(
 
             let headers = rdr
                 .headers()
-                .map_err(|e| ImportRejection::MalformedHeader(e.to_string()))?
+                .map_err(|_| ImportRejection::MalformedHeader)?
                 .clone();
             let expected_headers = [
                 "external_ref",
@@ -173,9 +178,7 @@ pub fn parse_bounded_statement_stream<R: Read>(
             ];
             let actual_headers: Vec<&str> = headers.iter().collect();
             if actual_headers != expected_headers {
-                return Err(ImportRejection::MalformedHeader(format!(
-                    "expected CSV headers {expected_headers:?}, got {actual_headers:?}"
-                )));
+                return Err(ImportRejection::MalformedHeader);
             }
 
             for (idx, result) in rdr.records().enumerate() {
@@ -187,9 +190,9 @@ pub fn parse_bounded_statement_stream<R: Read>(
                 }
                 report.total_rows += 1;
                 match result {
-                    Err(e) => report.quarantined.push(QuarantinedStatementRow {
+                    Err(_) => report.quarantined.push(QuarantinedStatementRow {
                         row_number,
-                        reason: format!("csv parse error: {e}"),
+                        reason: "csv_parse_error",
                     }),
                     Ok(rec) => {
                         let raw = RawStatementRow {
@@ -214,23 +217,22 @@ pub fn parse_bounded_statement_stream<R: Read>(
         }
         StatementFormat::JsonLines => {
             let lines = BufReader::new(buf.as_slice()).lines();
-            let mut row_number = 0usize;
-            for line_res in lines {
-                let line = line_res.map_err(|e| ImportRejection::Io(e.to_string()))?;
+            for (idx, line_res) in lines.enumerate() {
+                let row_number = idx + 1;
+                let line = line_res.map_err(|_| ImportRejection::Io)?;
                 if line.trim().is_empty() {
                     continue;
                 }
-                row_number += 1;
-                if row_number > limits.max_records {
+                if report.total_rows + 1 > limits.max_records {
                     return Err(ImportRejection::RecordLimitExceeded {
                         max_records: limits.max_records,
                     });
                 }
                 report.total_rows += 1;
                 match serde_json::from_str::<RawStatementRow>(&line) {
-                    Err(e) => report.quarantined.push(QuarantinedStatementRow {
+                    Err(_) => report.quarantined.push(QuarantinedStatementRow {
                         row_number,
-                        reason: format!("json parse error: {e}"),
+                        reason: "json_parse_error",
                     }),
                     Ok(raw) => {
                         classify_row(
@@ -262,64 +264,63 @@ fn classify_row(
     if ext_ref.is_empty() {
         report.quarantined.push(QuarantinedStatementRow {
             row_number,
-            reason: "external_ref must not be blank".to_owned(),
+            reason: "blank_external_ref",
         });
         return;
     }
     if raw.mode.trim() != "test" {
         report.quarantined.push(QuarantinedStatementRow {
             row_number,
-            reason: format!("non-test mode '{}' quarantined", raw.mode.trim()),
+            reason: "non_test_mode",
         });
         return;
     }
     let Some(kind) = StatementRowKind::parse(&raw.kind) else {
         report.quarantined.push(QuarantinedStatementRow {
             row_number,
-            reason: format!("unsupported kind '{}'", raw.kind.trim()),
+            reason: "unsupported_kind",
         });
         return;
     };
     if raw.currency.trim() != "INR" {
         report.quarantined.push(QuarantinedStatementRow {
             row_number,
-            reason: format!("unsupported currency '{}'", raw.currency.trim()),
+            reason: "unsupported_currency",
         });
         return;
     }
     let Ok(amount) = Money::from_digit_str(raw.amount_minor.trim(), Currency::Inr) else {
         report.quarantined.push(QuarantinedStatementRow {
             row_number,
-            reason: "invalid amount_minor".to_owned(),
+            reason: "invalid_amount_minor",
         });
         return;
     };
     if amount.is_zero() {
         report.quarantined.push(QuarantinedStatementRow {
             row_number,
-            reason: "amount_minor must be positive".to_owned(),
+            reason: "non_positive_amount",
         });
         return;
     }
     let occurred = raw.occurred_at_rfc3339.trim();
-    if occurred.is_empty() {
+    if !is_valid_rfc3339_timestamp(occurred) {
         report.quarantined.push(QuarantinedStatementRow {
             row_number,
-            reason: "occurred_at_rfc3339 must not be blank".to_owned(),
+            reason: "invalid_occurred_at_rfc3339",
         });
         return;
     }
 
+    // Canonical length-prefixed SHA-256 prevents delimiter ambiguity across field boundaries.
     let mut hasher = Sha256::new();
-    hasher.update(ctx.tenant_id().to_string().as_bytes());
-    hasher.update(b"|test|");
-    hasher.update(ext_ref.as_bytes());
-    hasher.update(b"|");
-    hasher.update(kind.as_str().as_bytes());
-    hasher.update(b"|");
-    hasher.update(amount.to_digit_string().as_bytes());
-    hasher.update(b"|INR|");
-    hasher.update(occurred.as_bytes());
+    hash_len_prefixed(&mut hasher, ctx.tenant_id().to_string().as_bytes());
+    hash_len_prefixed(&mut hasher, b"test");
+    hash_len_prefixed(&mut hasher, ext_ref.as_bytes());
+    hash_len_prefixed(&mut hasher, kind.as_str().as_bytes());
+    hash_len_prefixed(&mut hasher, amount.to_digit_string().as_bytes());
+    hash_len_prefixed(&mut hasher, b"INR");
+    hash_len_prefixed(&mut hasher, occurred.as_bytes());
     let row_sha256: [u8; 32] = hasher.finalize().into();
 
     if seen_hashes.contains(&row_sha256) || !batch_hashes.insert(row_sha256) {
@@ -339,4 +340,66 @@ fn classify_row(
         occurred_at_rfc3339: occurred.to_owned(),
         row_sha256,
     });
+}
+
+fn hash_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+/// Validates strict calendrical RFC 3339 timestamps (`YYYY-MM-DDTHH:MM:SSZ` or
+/// `YYYY-MM-DDTHH:MM:SS[+-]HH:MM`).
+fn is_valid_rfc3339_timestamp(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 20 && b.len() != 25 {
+        return false;
+    }
+    if b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
+        return false;
+    }
+    let Ok(year) = s[0..4].parse::<u32>() else {
+        return false;
+    };
+    let Ok(month) = s[5..7].parse::<u32>() else {
+        return false;
+    };
+    let Ok(day) = s[8..10].parse::<u32>() else {
+        return false;
+    };
+    let Ok(hour) = s[11..13].parse::<u32>() else {
+        return false;
+    };
+    let Ok(min) = s[14..16].parse::<u32>() else {
+        return false;
+    };
+    let Ok(sec) = s[17..19].parse::<u32>() else {
+        return false;
+    };
+    if !(1..=12).contains(&month) || hour > 23 || min > 59 || sec > 59 {
+        return false;
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    if !(1..=max_day).contains(&day) {
+        return false;
+    }
+    if b.len() == 20 {
+        return b[19] == b'Z';
+    }
+    if (b[19] != b'+' && b[19] != b'-') || b[22] != b':' {
+        return false;
+    }
+    let Ok(off_h) = s[20..22].parse::<u32>() else {
+        return false;
+    };
+    let Ok(off_m) = s[23..25].parse::<u32>() else {
+        return false;
+    };
+    off_h <= 23 && off_m <= 59
 }
