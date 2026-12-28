@@ -101,12 +101,8 @@ async fn fake_bank_adapter_handles_pending_nonfinal_422_conflict_and_signed_inqu
                 break;
             };
             let status_code = mode_srv.load(Ordering::SeqCst);
-            let mut buf = vec![0_u8; 8192];
-            let n = sock.read(&mut buf).await.unwrap_or(0);
-            let req = String::from_utf8_lossy(&buf[..n]);
+            let (req, req_body) = read_http_request(&mut sock).await;
             let is_inquiry = req.starts_with("POST /sandbox/v1/transfers/inquiry ");
-            let body_start = req.find("\r\n\r\n").map_or(n, |i| i + 4);
-            let req_body = &buf[body_start..n];
 
             // Verify incoming HMAC signature using request_key.
             let ts_hdr = req
@@ -121,7 +117,7 @@ async fn fake_bank_adapter_handles_pending_nonfinal_422_conflict_and_signed_inqu
                 .and_then(|l| l.split_once(':'))
                 .map(|(_, v)| v.trim().to_owned())
                 .unwrap_or_default();
-            assert_eq!(sig_hdr, hmac_hex(&request_key, &ts_hdr, req_body));
+            assert_eq!(sig_hdr, hmac_hex(&request_key, &ts_hdr, &req_body));
 
             if is_inquiry {
                 if status_code == 999 {
@@ -517,4 +513,229 @@ fn strict_structural_inquiry_decoding_rejects_malformed_duplicate_unknown_and_sp
             Err(AuthenticationFailed)
         );
     }
+
+    // Blank provider_credit_id, nested duplicate key in scope, and trailing JSON
+    let extra_bad_payloads = [
+        valid_json.replacen(&credit_id.to_string(), "   ", 1),
+        valid_json.replacen(&credit_id.to_string(), "", 1),
+        valid_json.replacen(
+            &format!(r#""tenant_id":"{tenant_id}""#),
+            &format!(r#""tenant_id":"{tenant_id}","tenant_id":"{tenant_id}""#),
+            1,
+        ),
+        format!("{valid_json} {{\"trailing\":true}}"),
+    ];
+    for bad in extra_bad_payloads {
+        assert_eq!(
+            auth.authenticate(
+                &expected,
+                &frame_signed_response(&inquiry_key, ts, "k-test", &bad)
+            ),
+            Err(AuthenticationFailed)
+        );
+    }
+
+    // Reject Live expected modes even when signed response is valid test-mode JSON:
+    // (Live, Live), (Test, Live), and (Live, Test).
+    for (tenant_mode, ns_mode) in [
+        (EnvironmentMode::Live, EnvironmentMode::Live),
+        (EnvironmentMode::Test, EnvironmentMode::Live),
+        (EnvironmentMode::Live, EnvironmentMode::Test),
+    ] {
+        let mut live_expected = expected.clone();
+        live_expected.payment.tenant = TenantContext::new(tenant_id, tenant_mode);
+        live_expected.namespace.mode = ns_mode;
+        assert_eq!(
+            auth.authenticate(&live_expected, &valid_framed),
+            Err(AuthenticationFailed)
+        );
+        assert!(
+            verify_inquiry(
+                &auth,
+                &live_expected,
+                InquiryTimePolicy {
+                    now: 1798156805,
+                    max_age: 300,
+                    max_future_skew: 60,
+                },
+                &valid_framed,
+            )
+            .is_err()
+        );
+    }
+}
+
+async fn read_http_request(sock: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
+    let mut buf = Vec::with_capacity(2048);
+    let mut tmp = [0_u8; 1024];
+    let header_end = loop {
+        let n = sock.read(&mut tmp).await.unwrap_or(0);
+        if n == 0 {
+            return (String::from_utf8_lossy(&buf).into_owned(), Vec::new());
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let headers = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let content_len = headers
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+        .and_then(|l| l.split_once(':'))
+        .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    while buf.len() < header_end + content_len {
+        let n = sock.read(&mut tmp).await.unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    let body = buf[header_end..buf.len().min(header_end + content_len)].to_vec();
+    (headers, body)
+}
+
+#[tokio::test]
+async fn real_fake_bank_simulator_initiate_and_verified_inquiry_roundtrip() {
+    let base_url = match std::env::var("FAKE_BANK_SIMULATOR_URL") {
+        Ok(url) => url,
+        Err(_) if std::env::var("REQUIRE_FAKE_BANK_SIMULATOR").is_ok() => {
+            panic!("FAKE_BANK_SIMULATOR_URL must be set when REQUIRE_FAKE_BANK_SIMULATOR is set");
+        }
+        Err(_) => {
+            eprintln!(
+                "FAKE_BANK_SIMULATOR_URL not set; skipping real fake-bank simulator round-trip"
+            );
+            return;
+        }
+    };
+
+    let tenant_id: TenantId = std::env::var("FAKE_BANK_TENANT_ID")
+        .expect("FAKE_BANK_TENANT_ID")
+        .parse()
+        .expect("tenant_id");
+    let account_id: DomainUuid = std::env::var("FAKE_BANK_CREDIT_ACCOUNT")
+        .expect("FAKE_BANK_CREDIT_ACCOUNT")
+        .parse()
+        .expect("credit_account");
+    let provider = std::env::var("FAKE_BANK_PROVIDER").expect("FAKE_BANK_PROVIDER");
+    let key_id = std::env::var("FAKE_BANK_KEY_ID").expect("FAKE_BANK_KEY_ID");
+    let request_key = decode_hex32(&std::env::var("FAKE_BANK_REQUEST_KEY_HEX").expect("req key"));
+    let inquiry_key = decode_hex32(&std::env::var("FAKE_BANK_INQUIRY_KEY_HEX").expect("inq key"));
+
+    let adapter = FakeBankHttpAdapter::new(FakeBankAdapterConfig {
+        base_url,
+        provider_key: provider.clone(),
+        account_id,
+        key_id: key_id.clone(),
+        request_key,
+        inquiry_key,
+        request_timeout: Duration::from_secs(3),
+    })
+    .expect("adapter");
+
+    let ctx = TenantContext::new(tenant_id, EnvironmentMode::Test);
+    let operation_id = OperationId::from_bytes([0x1a; 16]);
+    let attempt_id = AttemptId::from_bytes([0x2b; 16]);
+    let order_id = OrderId::from_bytes([0x3c; 16]);
+    let amount = Money::inr(25_000).expect("25000");
+
+    let cmd = InitiatePaymentCmd {
+        tenant: ctx,
+        order_id,
+        order_ref: "sim-ord-1".to_owned(),
+        attempt_id,
+        operation_id,
+        amount,
+        idempotency_key: operation_id.to_string(),
+        timeout_ms: 2_500,
+    };
+    let init_resp = adapter.initiate_payment(cmd).await.expect("real initiate");
+    assert_eq!(init_resp.outcome, NormalizedOutcome::Pending);
+    assert!(!init_resp.is_final);
+    assert_eq!(init_resp.raw_code.as_deref(), Some("accepted"));
+
+    let signed = adapter
+        .fetch_signed_inquiry(InquirePaymentQuery {
+            tenant: ctx,
+            attempt_id,
+            operation_id,
+            provider_ref: None,
+        })
+        .await
+        .expect("real signed inquiry");
+
+    let auth = FakeBankInquiryAuthenticator { inquiry_key };
+    let expected = ExpectedInquiry {
+        payment: PaymentIdentity {
+            tenant: ctx,
+            operation_id,
+            attempt_id,
+            order_id,
+            order_reference: "sim-ord-1".to_owned(),
+            beneficiary: account_id.to_string(),
+        },
+        namespace: EvidenceNamespace {
+            provider,
+            account_ref: account_id.to_string(),
+            mode: EnvironmentMode::Test,
+        },
+        amount,
+        source: "fake-bank-local".to_owned(),
+        key_id,
+    };
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    let verified = verify_inquiry(
+        &auth,
+        &expected,
+        InquiryTimePolicy {
+            now: now_secs + 1,
+            max_age: 300,
+            max_future_skew: 60,
+        },
+        &signed,
+    )
+    .expect("real simulator verify_inquiry");
+    assert!(matches!(verified, InquiryObservation::Final(_)));
+
+    // Insufficient funds against real fake-bank simulator -> 422 non-final + inquiry 404 non-final.
+    let over_op = OperationId::from_bytes([0x4d; 16]);
+    let over_cmd = InitiatePaymentCmd {
+        tenant: ctx,
+        order_id: OrderId::from_bytes([0x5e; 16]),
+        order_ref: "sim-ord-over".to_owned(),
+        attempt_id: AttemptId::from_bytes([0x6f; 16]),
+        operation_id: over_op,
+        amount: Money::inr(999_999_900).expect("huge"),
+        idempotency_key: over_op.to_string(),
+        timeout_ms: 2_500,
+    };
+    assert!(matches!(
+        adapter.initiate_payment(over_cmd).await,
+        Err(PortError::TemporarilyUnavailable(_))
+    ));
+    assert!(matches!(
+        adapter
+            .fetch_signed_inquiry(InquirePaymentQuery {
+                tenant: ctx,
+                attempt_id: AttemptId::from_bytes([0x6f; 16]),
+                operation_id: over_op,
+                provider_ref: None,
+            })
+            .await,
+        Err(PortError::TemporarilyUnavailable(_))
+    ));
+}
+
+fn decode_hex32(hex: &str) -> [u8; 32] {
+    assert_eq!(hex.len(), 64);
+    let mut out = [0_u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).expect("hex byte");
+    }
+    out
 }
