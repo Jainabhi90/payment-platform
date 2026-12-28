@@ -123,6 +123,18 @@ async fn fake_bank_adapter_handles_pending_nonfinal_422_conflict_and_signed_inqu
             assert_eq!(sig_hdr, hmac_hex(&request_key, &ts_hdr, req_body));
 
             if is_inquiry {
+                if status_code == 999 {
+                    // Chunked oversize response without Content-Length.
+                    let big = "A".repeat(20_000);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-fake-bank-timestamp: 1\r\nx-fake-bank-signature: {}\r\nx-fake-bank-key-id: k-test\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                        "0".repeat(64),
+                        big.len(),
+                        big
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    continue;
+                }
                 if status_code != 200 {
                     let resp_body = r#"{"code":"operation_unknown","is_final":false}"#;
                     let resp = format!(
@@ -157,6 +169,16 @@ async fn fake_bank_adapter_handles_pending_nonfinal_422_conflict_and_signed_inqu
                 );
                 let _ = sock.write_all(resp.as_bytes()).await;
             } else {
+                if status_code == 999 {
+                    let big = "B".repeat(20_000);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                        big.len(),
+                        big
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    continue;
+                }
                 let (status_line, resp_body) = match status_code {
                     200 => (
                         "200 OK",
@@ -301,6 +323,23 @@ async fn fake_bank_adapter_handles_pending_nonfinal_422_conflict_and_signed_inqu
         wrong_auth.authenticate(&expected, &signed),
         Err(AuthenticationFailed)
     );
+
+    // 5. Oversize chunked response without Content-Length stops reading and fails closed.
+    mode_status.store(999, Ordering::SeqCst);
+    assert!(matches!(
+        adapter.initiate_payment(cmd).await,
+        Err(PortError::TemporarilyUnavailable(_))
+    ));
+    let inq_oversize = InquirePaymentQuery {
+        tenant: ctx,
+        attempt_id,
+        operation_id,
+        provider_ref: None,
+    };
+    assert!(matches!(
+        adapter.fetch_signed_inquiry(inq_oversize).await,
+        Err(PortError::TemporarilyUnavailable(_))
+    ));
 
     server.abort();
 }

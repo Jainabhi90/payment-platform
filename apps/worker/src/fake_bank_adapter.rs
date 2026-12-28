@@ -168,23 +168,7 @@ impl ProviderPort for FakeBankHttpAdapter {
             .map_err(|e| PortError::TemporarilyUnavailable(format!("fake-bank transport: {e}")))?;
 
         let status = resp.status().as_u16();
-        if resp
-            .content_length()
-            .is_some_and(|len| len > MAX_RESPONSE_BYTES as u64)
-        {
-            return Err(PortError::TemporarilyUnavailable(
-                "fake-bank response exceeded MAX_RESPONSE_BYTES".to_owned(),
-            ));
-        }
-        let raw_bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| PortError::TemporarilyUnavailable(format!("fake-bank read body: {e}")))?;
-        if raw_bytes.len() > MAX_RESPONSE_BYTES {
-            return Err(PortError::TemporarilyUnavailable(
-                "fake-bank response body exceeded MAX_RESPONSE_BYTES".to_owned(),
-            ));
-        }
+        let raw_bytes = read_bounded_body(resp, MAX_RESPONSE_BYTES).await?;
         let raw_sha256: [u8; 32] = Sha256::digest(&raw_bytes).into();
         let observed = now_rfc3339()?;
 
@@ -288,22 +272,7 @@ impl SignedInquiryTransport for FakeBankHttpAdapter {
         let resp_kid = header_str(resp.headers(), HEADER_KEY_ID)
             .ok_or_else(|| PortError::TemporarilyUnavailable("missing key-id header".into()))?
             .to_owned();
-        if resp
-            .content_length()
-            .is_some_and(|len| len > MAX_RESPONSE_BYTES as u64)
-        {
-            return Err(PortError::TemporarilyUnavailable(
-                "fake-bank inquiry exceeded MAX_RESPONSE_BYTES".to_owned(),
-            ));
-        }
-        let raw_body = resp.bytes().await.map_err(|e| {
-            PortError::TemporarilyUnavailable(format!("fake-bank inquiry body: {e}"))
-        })?;
-        if raw_body.len() > MAX_RESPONSE_BYTES {
-            return Err(PortError::TemporarilyUnavailable(
-                "fake-bank inquiry body exceeded MAX_RESPONSE_BYTES".to_owned(),
-            ));
-        }
+        let raw_body = read_bounded_body(resp, MAX_RESPONSE_BYTES).await?;
 
         let mut framed = Vec::with_capacity(
             resp_ts.len() + resp_sig.len() + resp_kid.len() + 3 + raw_body.len(),
@@ -499,6 +468,34 @@ fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
         *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
     }
     Some(out)
+}
+
+async fn read_bounded_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, PortError> {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Err(PortError::TemporarilyUnavailable(
+            "fake-bank response exceeded MAX_RESPONSE_BYTES".to_owned(),
+        ));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| PortError::TemporarilyUnavailable(format!("fake-bank read chunk: {e}")))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(PortError::TemporarilyUnavailable(
+                "fake-bank streamed response exceeded MAX_RESPONSE_BYTES".to_owned(),
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
 
 fn header_str<'a>(headers: &'a reqwest::header::HeaderMap, name: &str) -> Option<&'a str> {
