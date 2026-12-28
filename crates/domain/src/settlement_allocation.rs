@@ -2,8 +2,9 @@
 //! (`SET-01` – `SET-05` / `docs/money-model.md` §1, partial domain contract only).
 //!
 //! Performs deterministic minor-unit arithmetic and scope validation on explicitly paired
-//! expected batch lines and observations. Does NOT implement settlement execution, matching
-//! policy, payout simulation, ledger posting, or fee/variance classification.
+//! expected batch lines and one target observation. This is arithmetic validation only —
+//! NOT authenticated evidence, global cross-observation double-allocation resistance,
+//! settlement finality, execution, payout, ledger posting, or finance approval.
 
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
@@ -442,7 +443,7 @@ mod tests {
             Err(SettlementAllocationError::DuplicateLineId(l1.id))
         );
 
-        // Tenant mismatch & mode mismatch
+        // Tenant mismatch & mode mismatch (line.mode and observation.mode independently)
         let other_scope = TenantContext::new(tenant(0x22), EnvironmentMode::Test);
         assert_eq!(
             validate_one_to_one_allocation(
@@ -456,6 +457,186 @@ mod tests {
                 },
             ),
             Err(SettlementAllocationError::TenantMismatch)
+        );
+        let live_line = ExpectedBatchLine {
+            mode: EnvironmentMode::Live,
+            ..l1.clone()
+        };
+        assert_eq!(
+            validate_one_to_one_allocation(
+                &scope,
+                &live_line,
+                &obs,
+                &AllocationPairing {
+                    expected_line_id: live_line.id,
+                    observation_id: obs.id,
+                    allocated_amount: inr(10_000),
+                },
+            ),
+            Err(SettlementAllocationError::ModeMismatch)
+        );
+        let live_obs = SettlementObservation {
+            mode: EnvironmentMode::Live,
+            ..obs.clone()
+        };
+        assert_eq!(
+            validate_one_to_one_allocation(
+                &scope,
+                &l1,
+                &live_obs,
+                &AllocationPairing {
+                    expected_line_id: l1.id,
+                    observation_id: live_obs.id,
+                    allocated_amount: inr(10_000),
+                },
+            ),
+            Err(SettlementAllocationError::ModeMismatch)
+        );
+
+        // Wrong observation_id on pairing
+        assert_eq!(
+            validate_one_to_one_allocation(
+                &scope,
+                &l1,
+                &obs,
+                &AllocationPairing {
+                    expected_line_id: l1.id,
+                    observation_id: obs_id(0xee),
+                    allocated_amount: inr(10_000),
+                },
+            ),
+            Err(SettlementAllocationError::ObservationMismatch)
+        );
+
+        // Per-line amount mismatch even when aggregate sum equals observation amount (30_000)
+        assert_eq!(
+            validate_many_to_one_allocation(
+                &scope,
+                &[l1.clone(), l2.clone()],
+                &obs,
+                &[
+                    AllocationPairing {
+                        expected_line_id: l1.id,
+                        observation_id: obs.id,
+                        allocated_amount: inr(15_000),
+                    },
+                    AllocationPairing {
+                        expected_line_id: l2.id,
+                        observation_id: obs.id,
+                        allocated_amount: inr(15_000),
+                    },
+                ],
+            ),
+            Err(SettlementAllocationError::LineAmountMismatch {
+                expected_minor: 10_000,
+                actual_minor: 15_000,
+            })
+        );
+
+        // Empty, count mismatch, unknown line, duplicate line in lines, and zero-amount rejections
+        assert_eq!(
+            validate_many_to_one_allocation(&scope, &[], &obs, &[]),
+            Err(SettlementAllocationError::EmptyAllocationSet)
+        );
+        assert_eq!(
+            validate_many_to_one_allocation(
+                &scope,
+                &[l1.clone(), l2.clone()],
+                &obs,
+                &[AllocationPairing {
+                    expected_line_id: l1.id,
+                    observation_id: obs.id,
+                    allocated_amount: inr(10_000),
+                }],
+            ),
+            Err(SettlementAllocationError::LinePairingCountMismatch {
+                expected: 2,
+                actual: 1,
+            })
+        );
+        assert_eq!(
+            validate_one_to_one_allocation(
+                &scope,
+                &l1,
+                &obs,
+                &AllocationPairing {
+                    expected_line_id: line_id(0x77),
+                    observation_id: obs.id,
+                    allocated_amount: inr(10_000),
+                },
+            ),
+            Err(SettlementAllocationError::UnknownOrUnpairedLine(line_id(
+                0x77
+            )))
+        );
+        assert_eq!(
+            validate_many_to_one_allocation(
+                &scope,
+                &[l1.clone(), l1.clone()],
+                &obs,
+                &[
+                    AllocationPairing {
+                        expected_line_id: l1.id,
+                        observation_id: obs.id,
+                        allocated_amount: inr(10_000),
+                    },
+                    AllocationPairing {
+                        expected_line_id: l2.id,
+                        observation_id: obs.id,
+                        allocated_amount: inr(20_000),
+                    },
+                ],
+            ),
+            Err(SettlementAllocationError::DuplicateLineId(l1.id))
+        );
+        assert_eq!(
+            validate_one_to_one_allocation(
+                &scope,
+                &ExpectedBatchLine {
+                    amount: inr(0),
+                    ..l1.clone()
+                },
+                &obs,
+                &AllocationPairing {
+                    expected_line_id: l1.id,
+                    observation_id: obs.id,
+                    allocated_amount: inr(0),
+                },
+            ),
+            Err(SettlementAllocationError::NonPositiveAmount("line.amount"))
+        );
+        assert_eq!(
+            validate_one_to_one_allocation(
+                &scope,
+                &l1,
+                &SettlementObservation {
+                    amount: inr(0),
+                    ..obs.clone()
+                },
+                &AllocationPairing {
+                    expected_line_id: l1.id,
+                    observation_id: obs.id,
+                    allocated_amount: inr(10_000),
+                },
+            ),
+            Err(SettlementAllocationError::NonPositiveAmount(
+                "observation.amount"
+            ))
+        );
+        assert_eq!(
+            validate_one_to_one_allocation(
+                &scope,
+                &l1,
+                &obs,
+                &AllocationPairing {
+                    expected_line_id: l1.id,
+                    observation_id: obs.id,
+                    allocated_amount: inr(0),
+                },
+            ),
+            Err(SettlementAllocationError::NonPositiveAmount(
+                "pairing.allocated_amount"
+            ))
         );
 
         // Nil ID & blank external_reference
