@@ -1,11 +1,11 @@
-//! Focused unit & PostgreSQL tests for `WebhookDispatcher` (`WHK-02` – `WHK-05`).
+//! Focused unit & PostgreSQL tests for sandbox `WebhookDispatcher` (`WHK-02` – `WHK-03`).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
 use contracts::EventType;
-use database::{OutboxEnqueuerPort, SqlxOutboxRepository, connect_runtime_pool};
+use database::{DbError, OutboxEnqueuerPort, SqlxOutboxRepository, connect_runtime_pool};
 use domain::{EnvironmentMode, TenantContext, TenantId};
 use sqlx::PgPool;
 use sqlx::types::Uuid;
@@ -13,32 +13,49 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use worker::{
     WebhookDispatchOutcome, WebhookDispatcher, WebhookTargetConfig, sign_webhook_payload,
-    validate_webhook_target_url, verify_webhook_signature,
+    validate_sandbox_loopback_url, verify_webhook_signature,
 };
 
 #[test]
-fn webhook_ssrf_and_hmac_guards_work() {
-    assert!(
-        validate_webhook_target_url("http://169.254.169.254/latest", EnvironmentMode::Live)
-            .is_err()
-    );
-    assert!(validate_webhook_target_url("https://10.0.0.1/hook", EnvironmentMode::Live).is_err());
-    assert!(validate_webhook_target_url("https://127.0.0.1/hook", EnvironmentMode::Live).is_err());
-    assert!(
-        validate_webhook_target_url("http://merchant.example/hook", EnvironmentMode::Live).is_err()
-    );
-    assert!(
-        validate_webhook_target_url("https://merchant.example/hook", EnvironmentMode::Live).is_ok()
-    );
+fn webhook_sandbox_guards_redaction_and_hmac_work() {
+    assert!(validate_sandbox_loopback_url("http://169.254.169.254/latest").is_err());
+    assert!(validate_sandbox_loopback_url("https://merchant.example/hook").is_err());
+    assert!(validate_sandbox_loopback_url("http://localhost:9000/hook").is_err());
+    assert!(validate_sandbox_loopback_url("http://10.0.0.1:9000/hook").is_err());
+    assert!(validate_sandbox_loopback_url("http://127.0.0.1:9000/hook").is_ok());
+    assert!(validate_sandbox_loopback_url("http://[::1]:9000/hook").is_ok());
 
-    assert!(
-        validate_webhook_target_url("http://127.0.0.1:9000/hook", EnvironmentMode::Test).is_ok()
-    );
-    assert!(
-        validate_webhook_target_url("http://169.254.169.254/hook", EnvironmentMode::Test).is_err()
-    );
-
+    let tenant_id = TenantId::from_bytes([0x11; 16]);
     let secret = [0x42_u8; 32];
+    let mut cfg = WebhookTargetConfig {
+        tenant_id,
+        mode: EnvironmentMode::Live,
+        worker_id: "w1".to_owned(),
+        target_url: "http://127.0.0.1:9000/hook".to_owned(),
+        key_id: "k1".to_owned(),
+        signing_secret: secret,
+        lease_seconds: 30.0,
+        max_attempts: 3,
+        request_timeout: Duration::from_secs(2),
+    };
+    assert!(matches!(
+        WebhookDispatcher::new(cfg.clone()),
+        Err(DbError::InvalidState(_))
+    ));
+
+    cfg.mode = EnvironmentMode::Test;
+    cfg.lease_seconds = 2.0; // Must exceed request_timeout + 5s.
+    assert!(matches!(
+        WebhookDispatcher::new(cfg.clone()),
+        Err(DbError::InvalidState(_))
+    ));
+
+    cfg.lease_seconds = 30.0;
+    let dbg = format!("{cfg:?}");
+    assert!(dbg.contains("[REDACTED]"));
+    assert!(!dbg.contains("66, 66"));
+    assert!(WebhookDispatcher::new(cfg).is_ok());
+
     let body = br#"{"id":"evt_1","type":"payment.paid"}"#;
     let sig = sign_webhook_payload(&secret, "1798156800", body).expect("sign");
     assert!(verify_webhook_signature(&secret, "1798156800", body, &sig));
@@ -96,12 +113,14 @@ async fn seed_test_tenant(pool: &PgPool, slug_prefix: &str) -> TenantContext {
 }
 
 #[tokio::test]
-async fn webhook_dispatcher_delivers_signed_outbox_and_dead_letters_on_failure() {
+async fn webhook_dispatcher_delivers_signed_outbox_and_enforces_tenant_mode_scope() {
     let Some(db_url) = require_db_url() else {
         return;
     };
     let pool = connect_runtime_pool(&db_url).await.expect("runtime pool");
     let ctx = seed_test_tenant(&pool, "whk02").await;
+    let other_ctx = seed_test_tenant(&pool, "whk02-other").await;
+    let live_ctx = TenantContext::new(ctx.tenant_id(), EnvironmentMode::Live);
 
     let secret = [0x33_u8; 32];
     let status_mode = Arc::new(AtomicU16::new(200));
@@ -172,19 +191,28 @@ async fn webhook_dispatcher_delivers_signed_outbox_and_dead_letters_on_failure()
         tx.commit().await.expect("commit seed 1");
     }
 
-    let dispatcher = WebhookDispatcher::new(
-        WebhookTargetConfig {
-            worker_id: "whk-worker-1".to_owned(),
-            target_url: format!("http://127.0.0.1:{}/hook", addr.port()),
-            key_id: "wh_test_key_v1".to_owned(),
-            signing_secret: secret,
-            lease_seconds: 30.0,
-            max_attempts: 1,
-            request_timeout: Duration::from_secs(2),
-        },
-        EnvironmentMode::Test,
-    )
+    let dispatcher = WebhookDispatcher::new(WebhookTargetConfig {
+        tenant_id: ctx.tenant_id(),
+        mode: EnvironmentMode::Test,
+        worker_id: "whk-worker-1".to_owned(),
+        target_url: format!("http://127.0.0.1:{}/hook", addr.port()),
+        key_id: "wh_test_key_v1".to_owned(),
+        signing_secret: secret,
+        lease_seconds: 30.0,
+        max_attempts: 1,
+        request_timeout: Duration::from_secs(2),
+    })
     .expect("dispatcher");
+
+    // Tenant and mode mismatches must fail closed before any DB claim or HTTP send.
+    assert!(matches!(
+        dispatcher.dispatch_next(&pool, &other_ctx).await,
+        Err(DbError::InvalidState(_))
+    ));
+    assert!(matches!(
+        dispatcher.dispatch_next(&pool, &live_ctx).await,
+        Err(DbError::InvalidState(_))
+    ));
 
     let out_ok = dispatcher
         .dispatch_next(&pool, &ctx)

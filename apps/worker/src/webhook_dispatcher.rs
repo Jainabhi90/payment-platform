@@ -1,11 +1,16 @@
-//! Outbound HMAC-SHA256 webhook signer, SSRF guard, and `SqlxOutboxRepository` dispatcher
-//! (`WHK-02` – `WHK-05`, `docs/event-contracts.md` §2).
+//! Sandbox-only outbound HMAC-SHA256 webhook signer and `SqlxOutboxRepository` dispatcher
+//! (`WHK-02` – `WHK-03`, sandbox scope only).
+//!
+//! Strictly restricted to `EnvironmentMode::Test`, a single configured `tenant_id`, and
+//! numeric loopback URLs (`127.0.0.1` / `[::1]`) with redirects and proxies disabled.
+//! Live SSRF DNS-after-resolution, key rotation, manual replay, and jitter remain deferred.
 
+use std::fmt;
 use std::net::IpAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use database::{ClaimedOutboxEvent, DbError, SqlxOutboxRepository};
-use domain::{EnvironmentMode, TenantContext};
+use domain::{EnvironmentMode, TenantContext, TenantId};
 use hmac::{Hmac, KeyInit, Mac};
 use reqwest::Client;
 use reqwest::redirect::Policy;
@@ -20,13 +25,16 @@ const HEADER_WEBHOOK_KEY_ID: &str = "x-webhook-key-id";
 const HEADER_WEBHOOK_EVENT_ID: &str = "x-webhook-event-id";
 const HEADER_WEBHOOK_EVENT_TYPE: &str = "x-webhook-event-type";
 const MAX_TIMEOUT_MS: u64 = 30_000;
+const MIN_LEASE_MARGIN_SECS: f64 = 5.0;
 
 /// Bounded retry delays in seconds per `docs/event-contracts.md` §2:
 /// `30s`, `2m`, `10m`, `1h`, `6h`, `24h`.
 const BACKOFF_SECS: [f64; 6] = [30.0, 120.0, 600.0, 3_600.0, 21_600.0, 86_400.0];
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct WebhookTargetConfig {
+    pub tenant_id: TenantId,
+    pub mode: EnvironmentMode,
     pub worker_id: String,
     pub target_url: String,
     pub key_id: String,
@@ -34,6 +42,22 @@ pub struct WebhookTargetConfig {
     pub lease_seconds: f64,
     pub max_attempts: i32,
     pub request_timeout: Duration,
+}
+
+impl fmt::Debug for WebhookTargetConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebhookTargetConfig")
+            .field("tenant_id", &self.tenant_id)
+            .field("mode", &self.mode)
+            .field("worker_id", &self.worker_id)
+            .field("target_url", &self.target_url)
+            .field("key_id", &self.key_id)
+            .field("signing_secret", &"[REDACTED]")
+            .field("lease_seconds", &self.lease_seconds)
+            .field("max_attempts", &self.max_attempts)
+            .field("request_timeout", &self.request_timeout)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,7 +80,13 @@ pub struct WebhookDispatcher {
 }
 
 impl WebhookDispatcher {
-    pub fn new(config: WebhookTargetConfig, mode: EnvironmentMode) -> Result<Self, DbError> {
+    pub fn new(config: WebhookTargetConfig) -> Result<Self, DbError> {
+        if config.mode != EnvironmentMode::Test {
+            return Err(DbError::InvalidState(
+                "sandbox webhook dispatcher permits EnvironmentMode::Test only; live delivery is deferred"
+                    .to_owned(),
+            ));
+        }
         if config.worker_id.trim().is_empty() || config.key_id.trim().is_empty() {
             return Err(DbError::InvalidState(
                 "webhook worker_id and key_id must not be blank".to_owned(),
@@ -74,10 +104,18 @@ impl WebhookDispatcher {
                 "webhook request_timeout must be between 100ms and 30s".to_owned(),
             ));
         }
-        validate_webhook_target_url(&config.target_url, mode)?;
+        if !config.lease_seconds.is_finite()
+            || config.lease_seconds < config.request_timeout.as_secs_f64() + MIN_LEASE_MARGIN_SECS
+        {
+            return Err(DbError::InvalidState(
+                "webhook lease_seconds must exceed request_timeout by at least 5s".to_owned(),
+            ));
+        }
+        validate_sandbox_loopback_url(&config.target_url)?;
 
         let client = Client::builder()
             .redirect(Policy::none())
+            .no_proxy()
             .timeout(config.request_timeout)
             .build()
             .map_err(|e| DbError::Integration(format!("failed to build webhook client: {e}")))?;
@@ -94,7 +132,13 @@ impl WebhookDispatcher {
         pool: &PgPool,
         ctx: &TenantContext,
     ) -> Result<WebhookDispatchOutcome, DbError> {
-        validate_webhook_target_url(&self.config.target_url, ctx.mode())?;
+        if ctx.mode() != EnvironmentMode::Test || ctx.tenant_id() != self.config.tenant_id {
+            return Err(DbError::InvalidState(
+                "webhook dispatch caller tenant/mode does not match sandbox target config"
+                    .to_owned(),
+            ));
+        }
+        validate_sandbox_loopback_url(&self.config.target_url)?;
 
         let claimed = {
             let mut tx = begin_scoped_tx_static(pool, ctx).await?;
@@ -256,110 +300,31 @@ pub fn verify_webhook_signature(
     mac.verify_slice(&sig_bytes).is_ok()
 }
 
-/// Validates webhook URL against `WHK-05` SSRF rules (`docs/event-contracts.md` §2).
-pub fn validate_webhook_target_url(url: &str, mode: EnvironmentMode) -> Result<(), DbError> {
-    let (scheme_ok, rest) = if let Some(r) = url.strip_prefix("https://") {
-        (true, r)
-    } else if let Some(r) = url.strip_prefix("http://") {
-        (mode == EnvironmentMode::Test, r)
-    } else {
+/// Validates that a sandbox webhook target URL uses `http://` with a numeric loopback IP
+/// (`127.0.0.1` or `[::1]`) and no userinfo.
+pub fn validate_sandbox_loopback_url(url_str: &str) -> Result<(), DbError> {
+    let parsed = reqwest::Url::parse(url_str)
+        .map_err(|_| DbError::InvalidState("invalid sandbox webhook URL".to_owned()))?;
+    if parsed.scheme() != "http" || !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(DbError::InvalidState(
-            "webhook URL must use https:// (or http:// loopback in test mode)".to_owned(),
-        ));
-    };
-
-    if !scheme_ok {
-        return Err(DbError::InvalidState(
-            "live mode webhook URL must use https://".to_owned(),
+            "sandbox webhook URL must use http:// without userinfo".to_owned(),
         ));
     }
-
-    let authority = rest.split('/').next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
-        return Err(DbError::InvalidState(
-            "webhook URL authority is empty or contains userinfo".to_owned(),
-        ));
+    let host_str = parsed
+        .host_str()
+        .ok_or_else(|| DbError::InvalidState("missing webhook host".to_owned()))?;
+    let trimmed = host_str.trim_start_matches('[').trim_end_matches(']');
+    let ip: IpAddr = trimmed.parse().map_err(|_| {
+        DbError::InvalidState(format!(
+            "sandbox webhook target requires numeric loopback IP, got '{host_str}'"
+        ))
+    })?;
+    if !ip.is_loopback() {
+        return Err(DbError::InvalidState(format!(
+            "sandbox webhook target refuses non-loopback IP '{ip}'"
+        )));
     }
-
-    let host = if let Some(bracketed) = authority.strip_prefix('[') {
-        let Some((h, _)) = bracketed.split_once(']') else {
-            return Err(DbError::InvalidState("invalid IPv6 host".to_owned()));
-        };
-        h
-    } else {
-        authority.split_once(':').map_or(authority, |(h, _)| h)
-    };
-
-    if host.is_empty() {
-        return Err(DbError::InvalidState("missing webhook host".to_owned()));
-    }
-
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return validate_resolved_ip(ip, mode);
-    }
-
-    let lower = host.to_ascii_lowercase();
-    if lower == "localhost" || lower.ends_with(".localhost") {
-        if mode == EnvironmentMode::Test {
-            return Ok(());
-        }
-        return Err(DbError::InvalidState(
-            "localhost webhook targets are forbidden outside test mode".to_owned(),
-        ));
-    }
-    if lower.ends_with(".local") || lower.ends_with(".internal") {
-        return Err(DbError::InvalidState(
-            "internal/local domain webhook targets are forbidden".to_owned(),
-        ));
-    }
-
-    if mode == EnvironmentMode::Test {
-        return Err(DbError::InvalidState(
-            "test mode webhook targets are restricted to localhost/127.0.0.1".to_owned(),
-        ));
-    }
-
     Ok(())
-}
-
-/// Validates a resolved IP against `WHK-05` SSRF rules.
-pub fn validate_resolved_ip(ip: IpAddr, mode: EnvironmentMode) -> Result<(), DbError> {
-    if mode == EnvironmentMode::Test {
-        return if ip.is_loopback() {
-            Ok(())
-        } else {
-            Err(DbError::InvalidState(format!(
-                "test mode webhook IP {ip} must be loopback"
-            )))
-        };
-    }
-
-    let forbidden = match ip {
-        IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_multicast()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64
-        }
-        IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || v6.is_multicast()
-                || v6.is_unspecified()
-                || (v6.segments()[0] & 0xfe00) == 0xfc00
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
-        }
-    };
-
-    if forbidden {
-        Err(DbError::InvalidState(format!(
-            "webhook IP {ip} is blocked by SSRF policy"
-        )))
-    } else {
-        Ok(())
-    }
 }
 
 fn backoff_delay_secs(attempt_count: i32) -> f64 {
