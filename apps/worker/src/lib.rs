@@ -23,6 +23,8 @@ use domain::{
 use domain::{InquirePaymentQuery, payment::evidence::InquiryObservation};
 use sqlx::{Postgres, Transaction, types::Uuid};
 
+pub mod fake_bank_adapter;
+pub use fake_bank_adapter::*;
 pub mod refund;
 pub use refund::*;
 
