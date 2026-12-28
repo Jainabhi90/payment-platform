@@ -19,6 +19,11 @@ impl PaymentLinkStatus {
     }
 }
 
+/// Reservation lifecycle states.
+///
+/// Note: `VerifiedPaid` and `ReleasedFailed` are retained here as future domain
+/// contract states only; persistence transitions to those terminal states are
+/// deferred until integration with authoritative payment/evidence verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaymentLinkReservationStatus {
     Reserved,

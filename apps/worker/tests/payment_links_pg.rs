@@ -1,5 +1,7 @@
-//! Focused PostgreSQL integration tests for `LNK-01` / `LNK-02` fixed-amount payment links
-//! and transactional last-slot reservations.
+//! Focused PostgreSQL integration tests for partial sandbox `LNK-01` / `LNK-02`
+//! fixed-amount payment links and transactional last-slot reservations.
+
+use std::time::Duration;
 
 use database::{
     CreatePaymentLinkCmd, DbError, ReserveLinkSlotResult, SqlxPaymentLinkRepository,
@@ -51,7 +53,7 @@ async fn seed_test_tenant(pool: &PgPool, slug_prefix: &str) -> TenantContext {
 }
 
 #[tokio::test]
-async fn payment_links_last_slot_unknown_hold_idempotency_and_rls_work() {
+async fn payment_links_sandbox_guards_unknown_hold_wall_clock_expiry_and_rls_work() {
     let Some(db_url) = require_db_url() else {
         return;
     };
@@ -61,7 +63,36 @@ async fn payment_links_last_slot_unknown_hold_idempotency_and_rls_work() {
     let live_ctx = TenantContext::new(ctx.tenant_id(), EnvironmentMode::Live);
     let repo = SqlxPaymentLinkRepository::new();
 
-    // 1. Create fixed-amount link (max_verified_payments = 2, amount = 25000 INR).
+    // 1. Live mode is rejected at both repository boundary and DB check constraint.
+    {
+        let mut tx_live = begin_scoped_tx(&pool, &live_ctx).await.expect("tx live");
+        assert!(matches!(
+            repo.create_link_in_tx(
+                &mut tx_live,
+                &live_ctx,
+                CreatePaymentLinkCmd {
+                    reference_code: "lnk-live-blocked".to_owned(),
+                    amount: Money::new(25_000, Currency::Inr).expect("money"),
+                    max_verified_payments: 1,
+                    expires_in_seconds: 3600,
+                },
+            )
+            .await,
+            Err(DbError::InvalidState(_))
+        ));
+        let direct_live = sqlx::query(
+            "INSERT INTO app.payment_links
+                (tenant_id, mode, reference_code, amount_minor, currency, max_verified_payments, expires_at)
+             VALUES ($1, 'live'::app.environment_mode, 'direct-live', 1000, 'INR'::app.currency_code, 1, now() + interval '1 hour')",
+        )
+        .bind(Uuid::from_bytes(*ctx.tenant_id().as_uuid().as_bytes()))
+        .execute(&mut *tx_live)
+        .await;
+        assert!(direct_live.is_err());
+        tx_live.rollback().await.expect("rb live");
+    }
+
+    // 2. Create fixed-amount link (max_verified_payments = 2, amount = 25000 INR).
     let link = {
         let mut tx = begin_scoped_tx(&pool, &ctx).await.expect("tx create");
         let rec = repo
@@ -83,18 +114,7 @@ async fn payment_links_last_slot_unknown_hold_idempotency_and_rls_work() {
     assert_eq!(link.amount.amount_minor(), 25_000);
     assert_eq!(link.max_verified_payments, 2);
 
-    // 2. Server-owned amount/currency/max_verified_payments are immutable in DB.
-    {
-        let mut tx = begin_scoped_tx(&pool, &ctx).await.expect("tx immut");
-        let mut_res = sqlx::query("UPDATE app.payment_links SET amount_minor = 1 WHERE id = $1")
-            .bind(Uuid::from_bytes(*link.id.as_uuid().as_bytes()))
-            .execute(&mut *tx)
-            .await;
-        assert!(mut_res.is_err());
-        tx.rollback().await.expect("rb immut");
-    }
-
-    // 3. Cross-tenant & cross-mode isolation (RLS).
+    // 3. Cross-tenant RLS isolation.
     {
         let mut tx = begin_scoped_tx(&pool, &other_ctx).await.expect("tx other");
         assert!(matches!(
@@ -107,13 +127,6 @@ async fn payment_links_last_slot_unknown_hold_idempotency_and_rls_work() {
             Err(DbError::NotFound)
         ));
         tx.rollback().await.expect("rb other");
-
-        let mut tx_live = begin_scoped_tx(&pool, &live_ctx).await.expect("tx live");
-        assert!(matches!(
-            repo.get_link_in_tx(&mut tx_live, &live_ctx, link.id).await,
-            Err(DbError::NotFound)
-        ));
-        tx_live.rollback().await.expect("rb live");
     }
 
     // 4. Reserve slot 1 + idempotent replay + conflict.
@@ -179,7 +192,7 @@ async fn payment_links_last_slot_unknown_hold_idempotency_and_rls_work() {
         other => panic!("expected exactly 1 winner and 1 slot rejection, got {other:?}"),
     };
 
-    // 6. UNKNOWN retains its slot (third caller must still be rejected).
+    // 6. UNKNOWN_HELD retains its slot fail-closed; third caller rejected.
     {
         let mut tx = begin_scoped_tx(&pool, &ctx).await.expect("tx unk");
         let unk = repo
@@ -191,54 +204,49 @@ async fn payment_links_last_slot_unknown_hold_idempotency_and_rls_work() {
             .reserve_slot_in_tx(&mut tx, &ctx, link.id, "idem-3", "h-3")
             .await;
         assert!(matches!(third, Err(DbError::InvalidState(_))));
-        tx.commit().await.expect("commit unk");
-    }
-
-    // 7. Definitive failure releases slot; verified paid consumes slot permanently.
-    {
-        let mut tx = begin_scoped_tx(&pool, &ctx).await.expect("tx fail+paid");
-        let rel = repo
-            .release_reservation_failed_in_tx(&mut tx, &ctx, winner.id)
-            .await
-            .expect("release failed");
-        assert_eq!(rel.status, PaymentLinkReservationStatus::ReleasedFailed);
-
-        let paid1 = repo
-            .confirm_reservation_paid_in_tx(&mut tx, &ctx, res1.id)
-            .await
-            .expect("confirm paid1");
-        assert_eq!(paid1.status, PaymentLinkReservationStatus::VerifiedPaid);
-
-        // Now 1 paid, 0 active -> 1 slot open again.
-        let ReserveLinkSlotResult::Reserved(res2) = repo
-            .reserve_slot_in_tx(&mut tx, &ctx, link.id, "idem-4", "h-4")
-            .await
-            .expect("res2")
-        else {
-            panic!("expected Reserved");
-        };
-        let paid2 = repo
-            .confirm_reservation_paid_in_tx(&mut tx, &ctx, res2.id)
-            .await
-            .expect("confirm paid2");
-        assert_eq!(paid2.status, PaymentLinkReservationStatus::VerifiedPaid);
 
         let cur = repo
             .get_link_in_tx(&mut tx, &ctx, link.id)
             .await
             .expect("get");
-        assert_eq!(cur.verified_paid_count, 2);
-        assert_eq!(cur.active_reserved_count, 0);
-
-        // Exhausted: no more reservations allowed.
-        let extra = repo
-            .reserve_slot_in_tx(&mut tx, &ctx, link.id, "idem-5", "h-5")
-            .await;
-        assert!(matches!(extra, Err(DbError::InvalidState(_))));
-        tx.commit().await.expect("commit fail+paid");
+        assert_eq!(cur.active_reserved_count, 2);
+        assert_eq!(cur.verified_paid_count, 0);
+        tx.commit().await.expect("commit unk");
     }
 
-    // 8. Revocation and expiry reject new reservations.
+    // 7. Direct scoped SQL drift resistance on payment_links & payment_link_reservations.
+    let link_uuid = Uuid::from_bytes(*link.id.as_uuid().as_bytes());
+    let res1_uuid = Uuid::from_bytes(*res1.id.as_uuid().as_bytes());
+    let drift_queries = [
+        sqlx::query("UPDATE app.payment_links SET amount_minor = 1 WHERE id = $1").bind(link_uuid),
+        sqlx::query("UPDATE app.payment_link_reservations SET amount_minor = 1 WHERE id = $1")
+            .bind(res1_uuid),
+        sqlx::query(
+            "UPDATE app.payment_link_reservations SET idempotency_key = 'tamper' WHERE id = $1",
+        )
+        .bind(res1_uuid),
+        sqlx::query(
+            "UPDATE app.payment_link_reservations SET status = 'VERIFIED_PAID' WHERE id = $1",
+        )
+        .bind(res1_uuid),
+        sqlx::query(
+            "UPDATE app.payment_link_reservations SET status = 'RELEASED_FAILED' WHERE id = $1",
+        )
+        .bind(res1_uuid),
+        sqlx::query(
+            "INSERT INTO app.payment_link_reservations (tenant_id, mode, link_id, idempotency_key, request_hash, amount_minor, currency, status)
+             VALUES ($1, 'test', $2, 'direct-overcap', 'h-over', 25000, 'INR', 'RESERVED')",
+        )
+        .bind(Uuid::from_bytes(*ctx.tenant_id().as_uuid().as_bytes()))
+        .bind(link_uuid),
+    ];
+    for q in drift_queries {
+        let mut tx = begin_scoped_tx(&pool, &ctx).await.expect("tx drift");
+        assert!(q.execute(&mut *tx).await.is_err());
+        tx.rollback().await.expect("rb drift");
+    }
+
+    // 8. Monotonic revocation: REVOKED cannot be reverted to ACTIVE and rejects new reserves.
     {
         let mut tx = begin_scoped_tx(&pool, &ctx).await.expect("tx rev");
         let rev_link = repo
@@ -264,32 +272,56 @@ async fn payment_links_last_slot_unknown_hold_idempotency_and_rls_work() {
                 .await,
             Err(DbError::InvalidState(_))
         ));
+        tx.commit().await.expect("commit rev");
 
-        let exp_link = repo
-            .create_link_in_tx(
-                &mut tx,
-                &ctx,
-                CreatePaymentLinkCmd {
-                    reference_code: "lnk-exp-1".to_owned(),
-                    amount: Money::new(10_000, Currency::Inr).expect("money"),
-                    max_verified_payments: 1,
-                    expires_in_seconds: 3600,
-                },
+        let mut tx_unrev = begin_scoped_tx(&pool, &ctx).await.expect("tx unrev");
+        let unrev = sqlx::query("UPDATE app.payment_links SET status = 'ACTIVE' WHERE id = $1")
+            .bind(Uuid::from_bytes(*rev_link.id.as_uuid().as_bytes()))
+            .execute(&mut *tx_unrev)
+            .await;
+        assert!(unrev.is_err());
+        tx_unrev.rollback().await.expect("rb unrev");
+    }
+
+    // 9. Wall-clock expiry (clock_timestamp) re-evaluated after tx start:
+    //    tx_late starts BEFORE expires_at, sleeps past expires_at, then attempts reserve -> rejected,
+    //    while idempotent replay of an earlier reservation still succeeds.
+    {
+        let short_link = {
+            let mut tx = begin_scoped_tx(&pool, &ctx).await.expect("tx short");
+            let row: Uuid = sqlx::query_scalar(
+                "INSERT INTO app.payment_links
+                    (tenant_id, mode, reference_code, amount_minor, currency, max_verified_payments, expires_at)
+                 VALUES ($1, 'test', 'lnk-short-exp', 10000, 'INR', 2, clock_timestamp() + interval '150 milliseconds')
+                 RETURNING id",
             )
+            .bind(Uuid::from_bytes(*ctx.tenant_id().as_uuid().as_bytes()))
+            .fetch_one(&mut *tx)
             .await
-            .expect("create exp link");
-        sqlx::query(
-            "UPDATE app.payment_links SET expires_at = now() - interval '1 second' WHERE id = $1",
-        )
-        .bind(Uuid::from_bytes(*exp_link.id.as_uuid().as_bytes()))
-        .execute(&mut *tx)
-        .await
-        .expect("force expire");
+            .expect("insert short");
+            let link_id = domain::PaymentLinkId::from_bytes(*row.as_bytes());
+            repo.reserve_slot_in_tx(&mut tx, &ctx, link_id, "idem-before-exp", "h-ok")
+                .await
+                .expect("reserve before exp");
+            tx.commit().await.expect("commit short");
+            link_id
+        };
+
+        let mut tx_late = begin_scoped_tx(&pool, &ctx).await.expect("tx late");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        // New reservation in tx_late (begun before expiry, reserved after wall-clock expiry) -> rejected.
         assert!(matches!(
-            repo.reserve_slot_in_tx(&mut tx, &ctx, exp_link.id, "idem-exp", "h-exp")
+            repo.reserve_slot_in_tx(&mut tx_late, &ctx, short_link, "idem-after-exp", "h-late")
                 .await,
             Err(DbError::InvalidState(_))
         ));
-        tx.commit().await.expect("commit rev");
+        // Idempotent replay of existing reservation still returns prior record.
+        let replay = repo
+            .reserve_slot_in_tx(&mut tx_late, &ctx, short_link, "idem-before-exp", "h-ok")
+            .await
+            .expect("replay after exp");
+        assert!(matches!(replay, ReserveLinkSlotResult::Replayed(_)));
+        tx_late.rollback().await.expect("rb late");
     }
 }
