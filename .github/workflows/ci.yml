@@ -157,7 +157,9 @@ jobs:
           PGPASSWORD="$PGPASSWORD_FB" psql -h 127.0.0.1 -p 15433 -U fakebank_admin -d fake_bank_sandbox -v ON_ERROR_STOP=1 <<'SQL'
             INSERT INTO public.bank_virtual_accounts (account_id, balance_minor) VALUES
               ('00000000-0000-0000-0000-000000000003', 100),
-              ('00000000-0000-0000-0000-000000000002', 0)
+              ('00000000-0000-0000-0000-000000000002', 0),
+              ('00000000-0000-0000-0000-000000000011', 100000),
+              ('00000000-0000-0000-0000-000000000012', 0)
             ON CONFLICT (account_id) DO NOTHING;
           SQL
 
@@ -171,6 +173,50 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: "0"
           CARGO_INCREMENTAL: "0"
         run: cargo test --workspace --locked
+
+      - name: Run mandatory ADP-01 real fake-bank simulator round-trip
+        env:
+          FAKE_BANK_TENANT_ID: "11111111-1111-4111-8111-111111111111"
+          FAKE_BANK_PROVIDER: "fake-bank-upi"
+          FAKE_BANK_KEY_ID: "fb-k1"
+          FAKE_BANK_DEBIT_ACCOUNT: "00000000-0000-0000-0000-000000000011"
+          FAKE_BANK_CREDIT_ACCOUNT: "00000000-0000-0000-0000-000000000012"
+          FAKE_BANK_REQUEST_KEY_HEX: "1111111111111111111111111111111111111111111111111111111111111111"
+          FAKE_BANK_INQUIRY_KEY_HEX: "2222222222222222222222222222222222222222222222222222222222222222"
+          FAKE_BANK_APP_PASSWORD: "ci_fb_app_pw"
+          FAKE_BANK_SIMULATOR_URL: "http://127.0.0.1:8090"
+          REQUIRE_FAKE_BANK_SIMULATOR: "1"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
+        run: |
+          set -euo pipefail
+          cargo build -p fake-bank --locked
+          ./target/debug/fake-bank > /tmp/fake-bank-ci.log 2>&1 &
+          FB_PID=$!
+          cleanup() {
+            kill "$FB_PID" >/dev/null 2>&1 || true
+            wait "$FB_PID" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          READY=0
+          for _ in $(seq 1 30); do
+            if ! kill -0 "$FB_PID" >/dev/null 2>&1; then
+              echo "fake-bank exited prematurely:"
+              cat /tmp/fake-bank-ci.log
+              exit 1
+            fi
+            if curl -s -o /dev/null http://127.0.0.1:8090/sandbox/v1/transfers; then
+              READY=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$READY" -ne 1 ]; then
+            echo "fake-bank failed to become ready within 30s:"
+            cat /tmp/fake-bank-ci.log
+            exit 1
+          fi
+          cargo test -p worker --test fake_bank_adapter_http real_fake_bank_simulator_initiate_and_verified_inquiry_roundtrip --locked -- --exact --nocapture
 
   # Pending post-F0 jobs (not enabled until actual packages/infra exist):
   # - frontend: pnpm install --frozen-lockfile, typecheck, lint, test, build (M1/M2)
