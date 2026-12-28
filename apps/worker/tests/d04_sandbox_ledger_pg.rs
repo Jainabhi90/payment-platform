@@ -356,7 +356,7 @@ async fn d04_sandbox_ledger_posts_balanced_templates_and_enforces_invariants() {
             maker_id,
             checker_id,
             linked_journal_id: cap_jid,
-            evidence_ref: "r".repeat(257),
+            evidence_ref: format!("{}x", " ".repeat(256)),
         };
         assert!(matches!(
             svc.post_sandbox_reversal_in_tx(&mut tx, &ctx, rev_src, rev_jid, &oversize_ref)
@@ -724,6 +724,154 @@ async fn d04_sandbox_ledger_posts_balanced_templates_and_enforces_invariants() {
         }
     }
 
+    // 6c. Premature SET CONSTRAINTS ALL IMMEDIATE followed by extra balanced lines in same tx
+    // still fails closed; caller-supplied created_txid rejected; padded oversize DB ref rejected.
+    {
+        let tenant_uuid = Uuid::from_bytes(*ctx.tenant_id().as_uuid().as_bytes());
+        let extra_orig_jid = JournalId::from_bytes([0x81; 16]);
+        let ledger_repo = SqlxLedgerRepository;
+        let extra_entry = JournalEntryInput {
+            journal_id: extra_orig_jid,
+            tenant: ctx,
+            source_event: ev_id(&ctx, EconomicEventKind::PaymentCaptured, 0x81),
+            lines: vec![
+                JournalLineInput {
+                    account_id: accounts.provider_receivable,
+                    direction: JournalDirection::Debit,
+                    amount: Money::inr(400).expect("400"),
+                },
+                JournalLineInput {
+                    account_id: accounts.customer_collection_clearing,
+                    direction: JournalDirection::Credit,
+                    amount: Money::inr(400).expect("400"),
+                },
+            ],
+        };
+        {
+            let mut tx_orig = begin_scoped_tx_static(&pool, &ctx)
+                .await
+                .expect("tx extra orig");
+            ledger_repo
+                .post_journal_in_tx(&mut tx_orig, extra_entry)
+                .await
+                .expect("post extra orig");
+            tx_orig.commit().await.expect("commit extra orig");
+        }
+
+        // Premature SET CONSTRAINTS ALL IMMEDIATE after valid reversal, then extra balanced lines
+        {
+            let mut tx_prem = begin_scoped_tx_static(&pool, &ctx).await.expect("tx prem");
+            let prem_rev_jid = JournalId::from_bytes([0x82; 16]);
+            let prem_app = MakerCheckerApproval {
+                maker_id,
+                checker_id,
+                linked_journal_id: extra_orig_jid,
+                evidence_ref: "prem-1".to_owned(),
+            };
+            svc.post_sandbox_reversal_in_tx(
+                &mut tx_prem,
+                &ctx,
+                ev_id(&ctx, EconomicEventKind::AdjustmentPosted, 0x82),
+                prem_rev_jid,
+                &prem_app,
+            )
+            .await
+            .expect("valid reversal before premature flush");
+
+            sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
+                .execute(&mut *tx_prem)
+                .await
+                .expect("premature flush passes while inverse is valid");
+
+            let prem_uuid = Uuid::from_bytes(*prem_rev_jid.as_uuid().as_bytes());
+            let first_extra = sqlx::query(
+                "INSERT INTO app.ledger_lines
+                   (journal_id, tenant_id, mode, book_id, currency, account_id, direction, amount_minor)
+                 VALUES ($1, $2, 'test', $3, 'INR', $4, 'DEBIT', 100)",
+            )
+            .bind(prem_uuid)
+            .bind(tenant_uuid)
+            .bind(book_id)
+            .bind(Uuid::from_bytes(*accounts.rounding.as_uuid().as_bytes()))
+            .execute(&mut *tx_prem)
+            .await;
+            if first_extra.is_ok() {
+                let second_extra = sqlx::query(
+                    "INSERT INTO app.ledger_lines
+                       (journal_id, tenant_id, mode, book_id, currency, account_id, direction, amount_minor)
+                     VALUES ($1, $2, 'test', $3, 'INR', $4, 'CREDIT', 100)",
+                )
+                .bind(prem_uuid)
+                .bind(tenant_uuid)
+                .bind(book_id)
+                .bind(Uuid::from_bytes(*accounts.provider_receivable.as_uuid().as_bytes()))
+                .execute(&mut *tx_prem)
+                .await;
+                if second_extra.is_ok() {
+                    assert!(tx_prem.commit().await.is_err());
+                }
+            }
+        }
+
+        // Caller-supplied created_txid rejected in Test mode
+        {
+            let mut tx_txid = begin_scoped_tx_static(&pool, &ctx).await.expect("tx txid");
+            let txid_err = sqlx::query(
+                "INSERT INTO app.ledger_journals
+                   (id, tenant_id, mode, book_id, currency, event_id, event_kind, template_version,
+                    canonical_fingerprint, created_txid)
+                 VALUES ($1, $2, 'test', $3, 'INR', $4, 'payment_captured', 1, 'fp-txid', '1'::xid8)",
+            )
+            .bind(Uuid::from_bytes([0x83; 16]))
+            .bind(tenant_uuid)
+            .bind(book_id)
+            .bind(Uuid::from_bytes([0x83; 16]))
+            .execute(&mut *tx_txid)
+            .await
+            .expect_err("spoofed created_txid must fail");
+            assert_eq!(
+                txid_err
+                    .as_database_error()
+                    .and_then(|d| d.code())
+                    .as_deref(),
+                Some("23514")
+            );
+            tx_txid.rollback().await.expect("rb txid");
+        }
+
+        // Padded oversize evidence_ref (> 256 raw bytes, 1 trimmed byte) rejected in DB
+        {
+            let mut tx_pad = begin_scoped_tx_static(&pool, &ctx).await.expect("tx pad");
+            let padded_ref = format!("{}x", " ".repeat(256));
+            let pad_err = sqlx::query(
+                "INSERT INTO app.ledger_journals
+                   (id, tenant_id, mode, book_id, currency, event_id, event_kind, template_version,
+                    canonical_fingerprint, reversal_of_journal_id, reversal_maker_id,
+                    reversal_checker_id, reversal_evidence_ref)
+                 VALUES ($1, $2, 'test', $3, 'INR', $4, 'adjustment_posted', 1, 'fp-pad', $5, $6, $7, $8)",
+            )
+            .bind(Uuid::from_bytes([0x84; 16]))
+            .bind(tenant_uuid)
+            .bind(book_id)
+            .bind(Uuid::from_bytes([0x84; 16]))
+            .bind(Uuid::from_bytes(*extra_orig_jid.as_uuid().as_bytes()))
+            .bind(Uuid::from_bytes(*maker_id.as_bytes()))
+            .bind(Uuid::from_bytes(*checker_id.as_bytes()))
+            .bind(&padded_ref)
+            .execute(&mut *tx_pad)
+            .await
+            .expect_err("padded oversize evidence_ref must fail");
+            assert_eq!(
+                pad_err
+                    .as_database_error()
+                    .and_then(|d| d.code())
+                    .as_deref(),
+                Some("23514")
+            );
+            tx_pad.rollback().await.expect("rb pad");
+        }
+    }
+
     // 7. Concurrent two-transaction reversal race on refund journal (0x22) with distinct event_ids:
     // exactly 1 succeeds and 1 fails with Conflict.
     {
@@ -804,7 +952,7 @@ async fn d04_sandbox_ledger_posts_balanced_templates_and_enforces_invariants() {
             .fetch_one(&mut *tx)
             .await
             .expect("j_count");
-        assert_eq!(j_count, 7); // cap + ref + set + rev(cap) + rev(ref) + dup_orig + rev(dup_orig)
+        assert_eq!(j_count, 8); // cap + ref + set + rev(cap) + rev(ref) + dup_orig + rev(dup_orig) + extra_orig
 
         // Verify actual persisted inverse lines of rev_jid match exact flipped lines of cap_jid
         let mismatch_cnt: i64 = sqlx::query_scalar(

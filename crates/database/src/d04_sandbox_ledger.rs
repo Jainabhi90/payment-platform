@@ -266,12 +266,12 @@ impl D04SandboxLedgerService {
         approval
             .validate()
             .map_err(|e| PortError::Validation(format!("d04 reversal approval rejected: {e:?}")))?;
-        let evidence_ref = approval.evidence_ref.trim();
-        if evidence_ref.len() > 256 {
+        if approval.evidence_ref.len() > 256 {
             return Err(PortError::Validation(
                 "d04 reversal evidence_ref exceeds 256 bytes".to_owned(),
             ));
         }
+        let evidence_ref = approval.evidence_ref.trim();
         if journal_id == approval.linked_journal_id {
             return Err(PortError::Validation(
                 "d04 reversal journal_id cannot equal linked_journal_id".to_owned(),
