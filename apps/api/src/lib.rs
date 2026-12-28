@@ -11,6 +11,9 @@ use contracts::{CreateAttemptRequest, CreateOrderRequest, CreateRefundRequest, E
 use domain::TenantContext;
 use serde::Serialize;
 
+pub mod auth;
+pub use auth::*;
+
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct HealthResponse {
     pub status: &'static str,
