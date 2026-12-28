@@ -27,6 +27,8 @@ pub mod fake_bank_adapter;
 pub use fake_bank_adapter::*;
 pub mod refund;
 pub use refund::*;
+pub mod webhook_dispatcher;
+pub use webhook_dispatcher::*;
 
 /// Trusted transport that fetches raw signed inquiry bytes from the provider.
 /// Verification and claim decoding happen exclusively inside `verify_inquiry`.
