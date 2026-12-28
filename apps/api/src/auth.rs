@@ -12,15 +12,19 @@ use argon2::password_hash::rand_core::OsRng;
 use argon2::{Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version};
 use domain::{EnvironmentMode, TenantContext};
 
+const MIN_KEY_PREFIX_BYTES: usize = 12;
+const MAX_KEY_PREFIX_BYTES: usize = 64;
 const MAX_SECRET_BYTES: usize = 256;
 const MAX_PHC_HASH_BYTES: usize = 256;
-const MAX_BEARER_TOKEN_BYTES: usize = 320;
+const MAX_BEARER_TOKEN_BYTES: usize = MAX_KEY_PREFIX_BYTES + 1 + MAX_SECRET_BYTES; // 321
 
-/// Hashes a non-empty synthetic secret (1..=256 bytes) using Argon2id v1.3 (`Params::DEFAULT`).
+/// Hashes a non-empty synthetic secret (1..=256 bytes, no leading/trailing whitespace)
+/// using Argon2id v1.3 (`Params::DEFAULT`).
 pub fn hash_secret_argon2id(secret: &str) -> Result<String, AppError> {
-    if secret.trim().is_empty() || secret.len() > MAX_SECRET_BYTES {
+    if secret.is_empty() || secret.len() > MAX_SECRET_BYTES || secret != secret.trim() {
         return Err(AppError::Validation {
-            message: "credential secret must be 1..=256 non-blank bytes".to_owned(),
+            message: "credential secret must be 1..=256 bytes without leading/trailing whitespace"
+                .to_owned(),
             fields: Vec::new(),
         });
     }
@@ -36,8 +40,9 @@ pub fn hash_secret_argon2id(secret: &str) -> Result<String, AppError> {
 /// enforcing bounded input lengths and exact `Params::DEFAULT` (`m=19456,t=2,p=1`)
 /// before running verification.
 pub fn verify_secret_argon2id(secret: &str, phc_hash: &str) -> bool {
-    if secret.trim().is_empty()
+    if secret.is_empty()
         || secret.len() > MAX_SECRET_BYTES
+        || secret != secret.trim()
         || phc_hash.is_empty()
         || phc_hash.len() > MAX_PHC_HASH_BYTES
     {
@@ -82,7 +87,7 @@ impl fmt::Debug for StoredSandboxCredential {
 }
 
 /// In-memory synthetic `AuthResolver` for sandbox (`EnvironmentMode::Test`) bearer tokens
-/// formatted as `pk_test_<prefix>.<secret>`.
+/// formatted as `pk_test_<prefix>.<secret>` (exact byte matching, max 321 bytes).
 #[derive(Debug, Clone, Default)]
 pub struct InMemorySandboxAuthResolver {
     credentials: BTreeMap<String, StoredSandboxCredential>,
@@ -94,7 +99,9 @@ impl InMemorySandboxAuthResolver {
     }
 
     /// Registers a synthetic `Test`-mode credential, hashing `secret` with Argon2id.
-    /// Rejects duplicate `key_prefix` registrations (including cross-tenant collisions).
+    /// Rejects duplicate `key_prefix` registrations (including cross-tenant collisions)
+    /// and rejects secrets with leading/trailing whitespace so registration and
+    /// `resolve_bearer` agree on the exact token grammar.
     pub fn register_test_credential(
         &mut self,
         key_prefix: impl Into<String>,
@@ -110,13 +117,13 @@ impl InMemorySandboxAuthResolver {
         let prefix = key_prefix.into();
         if !prefix.starts_with("pk_test_")
             || prefix.contains('.')
-            || prefix.len() < 12
-            || prefix.len() > 64
+            || prefix != prefix.trim()
+            || prefix.len() < MIN_KEY_PREFIX_BYTES
+            || prefix.len() > MAX_KEY_PREFIX_BYTES
         {
             return Err(AppError::Validation {
-                message:
-                    "sandbox key_prefix must be 12..=64 chars starting with 'pk_test_' without '.'"
-                        .to_owned(),
+                message: "sandbox key_prefix must be 12..=64 bytes starting with 'pk_test_' without '.' or outer whitespace"
+                    .to_owned(),
                 fields: Vec::new(),
             });
         }
@@ -137,18 +144,20 @@ impl InMemorySandboxAuthResolver {
 
 impl AuthResolver for InMemorySandboxAuthResolver {
     async fn resolve_bearer(&self, bearer_token: &str) -> Result<TenantContext, AppError> {
-        let token = bearer_token.trim();
-        if token.len() > MAX_BEARER_TOKEN_BYTES {
+        if bearer_token.is_empty() || bearer_token.len() > MAX_BEARER_TOKEN_BYTES {
             return Err(AppError::Unauthorized(
                 "invalid sandbox credential".to_owned(),
             ));
         }
-        let Some((prefix, secret)) = token.split_once('.') else {
+        let Some((prefix, secret)) = bearer_token.split_once('.') else {
             return Err(AppError::Unauthorized(
                 "invalid sandbox credential".to_owned(),
             ));
         };
-        if !prefix.starts_with("pk_test_") {
+        if !prefix.starts_with("pk_test_")
+            || prefix.len() < MIN_KEY_PREFIX_BYTES
+            || prefix.len() > MAX_KEY_PREFIX_BYTES
+        {
             return Err(AppError::Unauthorized(
                 "invalid sandbox credential".to_owned(),
             ));
