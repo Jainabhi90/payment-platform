@@ -164,6 +164,9 @@ impl SqlxPaymentLinkRepository {
     /// Transactionally reserves one slot on a fixed-amount link under row lock (`FOR UPDATE`),
     /// re-evaluating `clock_timestamp()` expiry after acquiring the lock and enforcing
     /// idempotent replay and server-owned amount/currency.
+    ///
+    /// Requires `READ COMMITTED` isolation (enforced fail-closed at the DB insertion boundary
+    /// so derived slot counts always observe committed reservations after acquiring `FOR UPDATE`).
     pub async fn reserve_slot_in_tx(
         &self,
         tx: &mut Transaction<'_, Postgres>,

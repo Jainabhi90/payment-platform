@@ -324,4 +324,75 @@ async fn payment_links_sandbox_guards_unknown_hold_wall_clock_expiry_and_rls_wor
         assert!(matches!(replay, ReserveLinkSlotResult::Replayed(_)));
         tx_late.rollback().await.expect("rb late");
     }
+
+    // 10. Isolation contract: REPEATABLE READ with stale snapshot must NOT bypass slot cap.
+    {
+        let cap1_link = {
+            let mut tx = begin_scoped_tx(&pool, &ctx).await.expect("tx cap1");
+            let rec = repo
+                .create_link_in_tx(
+                    &mut tx,
+                    &ctx,
+                    CreatePaymentLinkCmd {
+                        reference_code: "lnk-rr-cap1".to_owned(),
+                        amount: Money::new(10_000, Currency::Inr).expect("money"),
+                        max_verified_payments: 1,
+                        expires_in_seconds: 3600,
+                    },
+                )
+                .await
+                .expect("create cap1");
+            tx.commit().await.expect("commit cap1");
+            rec
+        };
+
+        // Start Tx2 in REPEATABLE READ and pin its snapshot BEFORE Tx1 commits.
+        let mut tx_rr = pool.begin().await.expect("begin rr");
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .execute(&mut *tx_rr)
+            .await
+            .expect("set rr");
+        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+            .bind(ctx.tenant_id().to_string())
+            .execute(&mut *tx_rr)
+            .await
+            .expect("set tenant rr");
+        sqlx::query("SELECT set_config('app.mode', 'test', true)")
+            .execute(&mut *tx_rr)
+            .await
+            .expect("set mode rr");
+        // First query pins REPEATABLE READ snapshot (sees 0 reservations).
+        let _ = repo
+            .get_link_in_tx(&mut tx_rr, &ctx, cap1_link.id)
+            .await
+            .expect("pin rr snapshot");
+
+        // Tx1 reserves the only slot in READ COMMITTED and commits.
+        {
+            let mut tx1 = begin_scoped_tx(&pool, &ctx).await.expect("tx1");
+            repo.reserve_slot_in_tx(&mut tx1, &ctx, cap1_link.id, "idem-rr-1", "h-1")
+                .await
+                .expect("tx1 reserve");
+            tx1.commit().await.expect("commit tx1");
+        }
+
+        // Tx2 (REPEATABLE READ with stale snapshot) must be rejected fail-closed!
+        let rr_res = repo
+            .reserve_slot_in_tx(&mut tx_rr, &ctx, cap1_link.id, "idem-rr-2", "h-2")
+            .await;
+        assert!(
+            rr_res.is_err(),
+            "REPEATABLE READ stale snapshot must not reserve beyond cap: {rr_res:?}"
+        );
+        tx_rr.rollback().await.expect("rb rr");
+
+        // Verify total reservations on cap1_link is still 1.
+        let mut tx_chk = begin_scoped_tx(&pool, &ctx).await.expect("tx chk cap1");
+        let cur = repo
+            .get_link_in_tx(&mut tx_chk, &ctx, cap1_link.id)
+            .await
+            .expect("get cap1");
+        assert_eq!(cur.active_reserved_count, 1);
+        tx_chk.rollback().await.expect("rb chk cap1");
+    }
 }

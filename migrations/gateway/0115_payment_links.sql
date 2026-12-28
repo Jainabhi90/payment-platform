@@ -90,6 +90,14 @@ declare
   v_link app.payment_links%rowtype;
   v_used integer;
 begin
+  -- Derived slot counts + parent FOR UPDATE require READ COMMITTED so each transaction
+  -- sees the latest committed child reservations after acquiring the parent row lock.
+  if current_setting('transaction_isolation') <> 'read committed' then
+    raise exception 'payment_link_reservation inserts require READ COMMITTED isolation (got %)',
+      current_setting('transaction_isolation')
+      using errcode = '42501';
+  end if;
+
   if new.status <> 'RESERVED' then
     raise exception 'new payment_link_reservation must start in RESERVED status'
       using errcode = '42501';
