@@ -207,6 +207,93 @@ ref_2,test,settlement,25000,INR,2024-02-29T23:59:59+05:30
             .await,
             Err(DbError::InvalidState(_))
         ));
+        // Duplicate candidate row_number with distinct external_ref
+        let dup_row_num = vec![
+            candidates[0].clone(),
+            PersistStatementRowInput {
+                row_number: candidates[0].row_number,
+                external_ref: "distinct-ref".to_owned(),
+                kind: StatementRowKind::Credit,
+                amount: Money::new(2000, Currency::Inr).expect("inr"),
+                occurred_at_rfc3339: "2026-12-28T00:00:00Z".to_owned(),
+            },
+        ];
+        assert!(matches!(
+            repo.record_import_batch_in_tx(
+                &mut tx,
+                &ctx,
+                "imp-dup-rownum",
+                StatementFormat::Csv,
+                2,
+                &dup_row_num,
+                0,
+                0,
+            )
+            .await,
+            Err(DbError::InvalidState(_))
+        ));
+        // Oversize idempotency_key (> 256 bytes)
+        let long_key = "k".repeat(257);
+        assert!(matches!(
+            repo.record_import_batch_in_tx(
+                &mut tx,
+                &ctx,
+                &long_key,
+                StatementFormat::Csv,
+                2,
+                &candidates,
+                0,
+                0,
+            )
+            .await,
+            Err(DbError::InvalidState(_))
+        ));
+        // Oversize external_ref (> 256 bytes)
+        let long_ref = vec![PersistStatementRowInput {
+            row_number: 1,
+            external_ref: "e".repeat(257),
+            kind: StatementRowKind::Credit,
+            amount: Money::new(1000, Currency::Inr).expect("inr"),
+            occurred_at_rfc3339: "2026-12-28T00:00:00Z".to_owned(),
+        }];
+        assert!(matches!(
+            repo.record_import_batch_in_tx(
+                &mut tx,
+                &ctx,
+                "imp-long-ref",
+                StatementFormat::Csv,
+                1,
+                &long_ref,
+                0,
+                0,
+            )
+            .await,
+            Err(DbError::InvalidState(_))
+        ));
+        // Oversize aggregate candidate bytes (> 1 MiB) across valid-length rows
+        let large_rows: Vec<PersistStatementRowInput> = (1..=4500_i32)
+            .map(|i| PersistStatementRowInput {
+                row_number: i,
+                external_ref: format!("ref-{i:04}-{}", "x".repeat(220)),
+                kind: StatementRowKind::Credit,
+                amount: Money::new(100, Currency::Inr).expect("inr"),
+                occurred_at_rfc3339: "2026-12-28T00:00:00Z".to_owned(),
+            })
+            .collect();
+        assert!(matches!(
+            repo.record_import_batch_in_tx(
+                &mut tx,
+                &ctx,
+                "imp-oversize-agg",
+                StatementFormat::Csv,
+                4500,
+                &large_rows,
+                0,
+                0,
+            )
+            .await,
+            Err(DbError::InvalidState(_))
+        ));
         tx.rollback().await.expect("rb invalid");
     }
 
@@ -309,6 +396,21 @@ ref_2,test,settlement,25000,INR,2024-02-29T23:59:59+05:30
             .await,
             Err(DbError::IdempotencyConflict)
         ));
+        // Valid counts-changed replay with identical candidates -> IdempotencyConflict.
+        assert!(matches!(
+            repo.record_import_batch_in_tx(
+                &mut tx,
+                &ctx,
+                "imp-batch-1",
+                StatementFormat::Csv,
+                5,
+                &candidates,
+                2,
+                1,
+            )
+            .await,
+            Err(DbError::IdempotencyConflict)
+        ));
         tx.rollback().await.expect("rb conflict");
     }
 
@@ -385,7 +487,8 @@ ref_2,test,settlement,25000,INR,2024-02-29T23:59:59+05:30
         assert!(tx_bad_batch.commit().await.is_err());
     }
 
-    // 9. Separate UPDATE/DELETE rejections on both tables + cross-tenant/mode RLS isolation.
+    // 9. Separate UPDATE/DELETE rejections on both tables (each in its own fresh tx asserting
+    // SQLSTATE 42501, not 25P02) + cross-tenant/mode RLS isolation.
     {
         let mut tx = begin_scoped_tx(&pool, &ctx).await.expect("tx chk");
         let batch_count: i64 =
@@ -394,6 +497,7 @@ ref_2,test,settlement,25000,INR,2024-02-29T23:59:59+05:30
                 .await
                 .expect("batch_count");
         assert_eq!(batch_count, 2);
+        tx.rollback().await.expect("rb chk");
 
         for sql in [
             "UPDATE app.statement_import_batches SET accepted_count = 99",
@@ -401,9 +505,18 @@ ref_2,test,settlement,25000,INR,2024-02-29T23:59:59+05:30
             "UPDATE app.statement_import_rows SET amount_minor = 1",
             "DELETE FROM app.statement_import_rows",
         ] {
-            assert!(sqlx::query(sql).execute(&mut *tx).await.is_err());
+            let mut tx_mut = begin_scoped_tx(&pool, &ctx).await.expect("tx mut");
+            let err = sqlx::query(sql)
+                .execute(&mut *tx_mut)
+                .await
+                .expect_err("expected append-only 42501 rejection");
+            assert_eq!(
+                err.as_database_error().and_then(|d| d.code()).as_deref(),
+                Some("42501"),
+                "expected SQLSTATE 42501 for `{sql}`, got {err:?}"
+            );
+            tx_mut.rollback().await.expect("rb mut");
         }
-        tx.rollback().await.expect("rb chk");
 
         let mut tx_other = begin_scoped_tx(&pool, &other_ctx).await.expect("tx other");
         let other_count: i64 =

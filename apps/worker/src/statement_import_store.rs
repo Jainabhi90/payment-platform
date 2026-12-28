@@ -2,8 +2,12 @@
 //!
 //! Derives a deterministic **normalized-manifest fingerprint** (`request_hash`) from the
 //! validated scope, format, counts, and ordered candidate fields (recomputing every row's
-//! length-prefixed SHA-256 via `statement_import::compute_row_sha256`). This represents
-//! normalized validated input identity, not a raw-byte file hash.
+//! length-prefixed SHA-256 via `statement_import::compute_row_sha256`).
+//!
+//! Trust boundary: hashes are recomputed by this repository from caller-supplied candidate
+//! fields (`normalized_manifest_hash`, not a raw-byte file hash), and direct scoped SQL inserts
+//! are neither a trusted raw-file authority nor verified bank evidence (no DB-level hash
+//! enforcement).
 
 use std::collections::BTreeSet;
 
@@ -14,9 +18,12 @@ use sqlx::types::Uuid;
 use sqlx::{Postgres, Row, Transaction};
 
 use crate::statement_import::{
-    MAX_IMPORT_RECORDS, StatementFormat, StatementImportReport, StatementRowKind,
+    MAX_IMPORT_BYTES, MAX_IMPORT_RECORDS, StatementFormat, StatementImportReport, StatementRowKind,
     compute_row_sha256, hash_len_prefixed, is_valid_rfc3339_timestamp,
 };
+
+pub const MAX_IDEMPOTENCY_KEY_BYTES: usize = 256;
+pub const MAX_EXTERNAL_REF_BYTES: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistStatementRowInput {
@@ -91,10 +98,10 @@ impl SqlxStatementImportRepository {
                 "statement import persistence is sandbox-only (EnvironmentMode::Test)".to_owned(),
             ));
         }
-        if idempotency_key.trim().is_empty() {
-            return Err(DbError::InvalidState(
-                "idempotency_key must not be blank".to_owned(),
-            ));
+        if idempotency_key.trim().is_empty() || idempotency_key.len() > MAX_IDEMPOTENCY_KEY_BYTES {
+            return Err(DbError::InvalidState(format!(
+                "idempotency_key must be non-blank and <= {MAX_IDEMPOTENCY_KEY_BYTES} bytes"
+            )));
         }
         let max_records_i32 = i32::try_from(MAX_IMPORT_RECORDS)
             .map_err(|_| DbError::InvalidState("MAX_IMPORT_RECORDS exceeds i32".to_owned()))?;
@@ -126,6 +133,7 @@ impl SqlxStatementImportRepository {
         let mut seen_row_nums = BTreeSet::new();
         let mut seen_row_hashes = BTreeSet::new();
         let mut verified_rows = Vec::with_capacity(candidate_rows.len());
+        let mut aggregate_bytes: usize = 0;
 
         let format_str = match format {
             StatementFormat::Csv => "CSV",
@@ -152,10 +160,10 @@ impl SqlxStatementImportRepository {
                 )));
             }
             let ext_ref = row.external_ref.trim();
-            if ext_ref.is_empty() {
-                return Err(DbError::InvalidState(
-                    "candidate external_ref must not be blank".to_owned(),
-                ));
+            if ext_ref.is_empty() || ext_ref.len() > MAX_EXTERNAL_REF_BYTES {
+                return Err(DbError::InvalidState(format!(
+                    "candidate external_ref must be non-blank and <= {MAX_EXTERNAL_REF_BYTES} bytes"
+                )));
             }
             if row.amount.currency() != Currency::Inr || row.amount.is_zero() {
                 return Err(DbError::InvalidState(
@@ -168,6 +176,20 @@ impl SqlxStatementImportRepository {
                     "candidate occurred_at_rfc3339 failed strict RFC 3339 validation".to_owned(),
                 ));
             }
+            let row_bytes = ext_ref
+                .len()
+                .checked_add(row.kind.as_str().len())
+                .and_then(|v| v.checked_add(row.amount.to_digit_string().len()))
+                .and_then(|v| v.checked_add(occurred.len()))
+                .ok_or_else(|| DbError::InvalidState("candidate byte count overflow".to_owned()))?;
+            aggregate_bytes = aggregate_bytes
+                .checked_add(row_bytes)
+                .filter(|&v| v <= MAX_IMPORT_BYTES)
+                .ok_or_else(|| {
+                    DbError::InvalidState(format!(
+                        "statement import candidate aggregate bytes exceed {MAX_IMPORT_BYTES}-byte limit"
+                    ))
+                })?;
             let row_sha256 = compute_row_sha256(ctx, ext_ref, row.kind, row.amount, occurred);
             if !seen_row_hashes.insert(row_sha256) {
                 return Err(DbError::InvalidState(
