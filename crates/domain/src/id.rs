@@ -161,3 +161,5 @@ define_uuid_id!(RefundId);
 define_uuid_id!(JournalId);
 define_uuid_id!(AccountId);
 define_uuid_id!(OutboxEventId);
+define_uuid_id!(PaymentLinkId);
+define_uuid_id!(PaymentLinkReservationId);
