@@ -4,6 +4,8 @@
 //! HMAC-SHA256 request signing, authenticated inquiry verification, and non-finality
 //! for unsigned `422 insufficient_funds` and transport/503 errors.
 
+use std::fmt;
+use std::net::IpAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use domain::payment::evidence::{
@@ -26,9 +28,11 @@ const HEADER_SIGNATURE: &str = "x-fake-bank-signature";
 const HEADER_KEY_ID: &str = "x-fake-bank-key-id";
 const DEFAULT_MAX_TIMEOUT_MS: u64 = 30_000;
 
+const MAX_RESPONSE_BYTES: usize = 16_384;
+
 type HmacSha256 = Hmac<Sha256>;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct FakeBankAdapterConfig {
     pub base_url: String,
     pub provider_key: String,
@@ -37,6 +41,20 @@ pub struct FakeBankAdapterConfig {
     pub request_key: [u8; 32],
     pub inquiry_key: [u8; 32],
     pub request_timeout: Duration,
+}
+
+impl fmt::Debug for FakeBankAdapterConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FakeBankAdapterConfig")
+            .field("base_url", &self.base_url)
+            .field("provider_key", &self.provider_key)
+            .field("account_id", &self.account_id)
+            .field("key_id", &self.key_id)
+            .field("request_key", &"[REDACTED]")
+            .field("inquiry_key", &"[REDACTED]")
+            .field("request_timeout", &self.request_timeout)
+            .finish()
+    }
 }
 
 #[derive(Clone)]
@@ -68,6 +86,7 @@ impl FakeBankHttpAdapter {
 
         let client = Client::builder()
             .redirect(Policy::none())
+            .no_proxy()
             .timeout(config.request_timeout)
             .build()
             .map_err(|e| PortError::Internal(format!("failed to build HTTP client: {e}")))?;
@@ -149,10 +168,23 @@ impl ProviderPort for FakeBankHttpAdapter {
             .map_err(|e| PortError::TemporarilyUnavailable(format!("fake-bank transport: {e}")))?;
 
         let status = resp.status().as_u16();
+        if resp
+            .content_length()
+            .is_some_and(|len| len > MAX_RESPONSE_BYTES as u64)
+        {
+            return Err(PortError::TemporarilyUnavailable(
+                "fake-bank response exceeded MAX_RESPONSE_BYTES".to_owned(),
+            ));
+        }
         let raw_bytes = resp
             .bytes()
             .await
             .map_err(|e| PortError::TemporarilyUnavailable(format!("fake-bank read body: {e}")))?;
+        if raw_bytes.len() > MAX_RESPONSE_BYTES {
+            return Err(PortError::TemporarilyUnavailable(
+                "fake-bank response body exceeded MAX_RESPONSE_BYTES".to_owned(),
+            ));
+        }
         let raw_sha256: [u8; 32] = Sha256::digest(&raw_bytes).into();
         let observed = now_rfc3339()?;
 
@@ -256,9 +288,22 @@ impl SignedInquiryTransport for FakeBankHttpAdapter {
         let resp_kid = header_str(resp.headers(), HEADER_KEY_ID)
             .ok_or_else(|| PortError::TemporarilyUnavailable("missing key-id header".into()))?
             .to_owned();
+        if resp
+            .content_length()
+            .is_some_and(|len| len > MAX_RESPONSE_BYTES as u64)
+        {
+            return Err(PortError::TemporarilyUnavailable(
+                "fake-bank inquiry exceeded MAX_RESPONSE_BYTES".to_owned(),
+            ));
+        }
         let raw_body = resp.bytes().await.map_err(|e| {
             PortError::TemporarilyUnavailable(format!("fake-bank inquiry body: {e}"))
         })?;
+        if raw_body.len() > MAX_RESPONSE_BYTES {
+            return Err(PortError::TemporarilyUnavailable(
+                "fake-bank inquiry body exceeded MAX_RESPONSE_BYTES".to_owned(),
+            ));
+        }
 
         let mut framed = Vec::with_capacity(
             resp_ts.len() + resp_sig.len() + resp_kid.len() + 3 + raw_body.len(),
@@ -275,9 +320,17 @@ impl SignedInquiryTransport for FakeBankHttpAdapter {
 }
 
 /// Verifies framed HMAC-SHA256 inquiry responses from `FakeBankHttpAdapter`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct FakeBankInquiryAuthenticator {
     pub inquiry_key: [u8; 32],
+}
+
+impl fmt::Debug for FakeBankInquiryAuthenticator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FakeBankInquiryAuthenticator")
+            .field("inquiry_key", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl InquiryAuthenticator for FakeBankInquiryAuthenticator {
@@ -389,19 +442,33 @@ impl InquiryAuthenticator for FakeBankInquiryAuthenticator {
     }
 }
 
-fn validate_loopback_base_url(url: &str) -> Result<(), PortError> {
-    let rest = url.strip_prefix("http://").ok_or_else(|| {
-        PortError::Validation("fake-bank base_url must use http:// loopback".to_owned())
-    })?;
-    if rest.contains('/') || rest.contains('?') || rest.contains('#') || rest.contains('@') {
+fn validate_loopback_base_url(url_str: &str) -> Result<(), PortError> {
+    let parsed = reqwest::Url::parse(url_str)
+        .map_err(|_| PortError::Validation("invalid fake-bank base_url".to_owned()))?;
+    if parsed.scheme() != "http"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || (parsed.path() != "/" && !parsed.path().is_empty())
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
         return Err(PortError::Validation(
-            "fake-bank base_url must not contain path, query, or userinfo".to_owned(),
+            "fake-bank base_url must be http://<numeric-loopback>[:port] with no path/query/userinfo"
+                .to_owned(),
         ));
     }
-    let host = rest.split_once(':').map_or(rest, |(h, _)| h);
-    if host != "127.0.0.1" && host != "localhost" {
+    let host_str = parsed
+        .host_str()
+        .ok_or_else(|| PortError::Validation("missing host in fake-bank base_url".to_owned()))?;
+    let trimmed = host_str.trim_start_matches('[').trim_end_matches(']');
+    let ip: IpAddr = trimmed.parse().map_err(|_| {
+        PortError::Validation(format!(
+            "fake-bank adapter requires numeric loopback IP, got '{host_str}'"
+        ))
+    })?;
+    if !ip.is_loopback() {
         return Err(PortError::Validation(format!(
-            "fake-bank adapter refuses non-loopback host '{host}'"
+            "fake-bank adapter refuses non-loopback IP '{ip}'"
         )));
     }
     Ok(())

@@ -58,8 +58,23 @@ fn non_loopback_base_url_is_rejected_fail_closed() {
         FakeBankHttpAdapter::new(cfg.clone()),
         Err(PortError::Validation(_))
     ));
+    cfg.base_url = "http://localhost:8090".to_owned();
+    assert!(matches!(
+        FakeBankHttpAdapter::new(cfg.clone()),
+        Err(PortError::Validation(_))
+    ));
     cfg.base_url = "http://127.0.0.1:8090".to_owned();
+    let cfg_dbg = format!("{cfg:?}");
+    assert!(cfg_dbg.contains("[REDACTED]"));
+    assert!(!cfg_dbg.contains("11, 11"));
     assert!(FakeBankHttpAdapter::new(cfg).is_ok());
+
+    let auth = FakeBankInquiryAuthenticator {
+        inquiry_key: [22; 32],
+    };
+    let auth_dbg = format!("{auth:?}");
+    assert!(auth_dbg.contains("[REDACTED]"));
+    assert!(!auth_dbg.contains("22, 22"));
 }
 
 #[tokio::test]
