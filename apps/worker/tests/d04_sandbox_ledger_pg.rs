@@ -2,14 +2,16 @@
 //! (`D04SandboxLedgerService` + `SqlxLedgerRepository`).
 
 use database::{D04SandboxLedgerService, connect_runtime_pool};
-use domain::ledger_policy::PROPOSED_D04_TEMPLATE_VERSION;
+use domain::ledger_policy::{MakerCheckerApproval, PROPOSED_D04_TEMPLATE_VERSION};
 use domain::{
     Currency, EconomicEventId, EconomicEventIdentity, EconomicEventKind, EnvironmentMode,
     EvidenceId, EvidenceNamespace, JournalId, Money, NormalizedEvidence, NormalizedOutcome,
-    PortError, TenantContext, TenantId,
+    PortError, TenantContext, TenantId, Uuid as DomainUuid,
 };
 use sqlx::types::Uuid;
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{PgPool, Postgres, Row, Transaction};
+use std::sync::Arc;
+use tokio::sync::Barrier;
 
 fn require_db_url() -> Option<String> {
     match std::env::var("DATABASE_URL") {
@@ -326,29 +328,263 @@ async fn d04_sandbox_ledger_posts_balanced_templates_and_enforces_invariants() {
         tx.rollback().await.expect("rollback");
     }
 
-    // 6. Verify persisted counts, immutable journals/lines, and cross-tenant RLS isolation.
+    // 6. LED-05 Reversal linkage: invalid approvals/self/cross-tenant rejected, valid full
+    // reversal reads persisted lines, replays idempotently, rejects different-event duplicates
+    // (including concurrent race), and prohibits reversal-of-reversal.
+    let maker_id = DomainUuid::from_bytes([0xa1; 16]);
+    let checker_id = DomainUuid::from_bytes([0xa2; 16]);
+    let rev_jid = JournalId::from_bytes([0x27; 16]);
+    let rev_src = ev_id(&ctx, EconomicEventKind::AdjustmentPosted, 0x37);
+    {
+        let mut tx = begin_scoped_tx_static(&pool, &ctx).await.expect("tx rev");
+        // Same-actor maker == checker rejected
+        let same_actor = MakerCheckerApproval {
+            maker_id,
+            checker_id: maker_id,
+            linked_journal_id: cap_jid,
+            evidence_ref: "chg-1".to_owned(),
+        };
+        assert!(matches!(
+            svc.post_sandbox_reversal_in_tx(&mut tx, &ctx, rev_src, rev_jid, &same_actor)
+                .await,
+            Err(PortError::Validation(_))
+        ));
+
+        // Self-reversal rejected
+        let valid_approval = MakerCheckerApproval {
+            maker_id,
+            checker_id,
+            linked_journal_id: cap_jid,
+            evidence_ref: "chg-1".to_owned(),
+        };
+        assert!(matches!(
+            svc.post_sandbox_reversal_in_tx(&mut tx, &ctx, rev_src, cap_jid, &valid_approval)
+                .await,
+            Err(PortError::Validation(_))
+        ));
+
+        // Nonexistent original journal rejected
+        let missing_rev = MakerCheckerApproval {
+            maker_id,
+            checker_id,
+            linked_journal_id: JournalId::from_bytes([0xee; 16]),
+            evidence_ref: "chg-1".to_owned(),
+        };
+        assert!(matches!(
+            svc.post_sandbox_reversal_in_tx(&mut tx, &ctx, rev_src, rev_jid, &missing_rev)
+                .await,
+            Err(PortError::Validation(_))
+        ));
+
+        // Valid reversal succeeds using persisted lines of cap_jid
+        let posted_rev = svc
+            .post_sandbox_reversal_in_tx(&mut tx, &ctx, rev_src, rev_jid, &valid_approval)
+            .await
+            .expect("post reversal");
+        assert_eq!(posted_rev, rev_jid);
+
+        // Identical same-event replay returns rev_jid
+        let replay_rev = svc
+            .post_sandbox_reversal_in_tx(
+                &mut tx,
+                &ctx,
+                rev_src,
+                JournalId::from_bytes([0x97; 16]),
+                &valid_approval,
+            )
+            .await
+            .expect("replay reversal");
+        assert_eq!(replay_rev, rev_jid);
+
+        // Conflicting same-event replay (different evidence_ref) -> Conflict
+        let conflict_approval = MakerCheckerApproval {
+            maker_id,
+            checker_id,
+            linked_journal_id: cap_jid,
+            evidence_ref: "chg-other".to_owned(),
+        };
+        assert!(matches!(
+            svc.post_sandbox_reversal_in_tx(&mut tx, &ctx, rev_src, rev_jid, &conflict_approval)
+                .await,
+            Err(PortError::Conflict(_))
+        ));
+
+        tx.commit().await.expect("commit rev");
+    }
+
+    // Separate transactions for DB-level duplicate-reversal Conflict and reversal-of-reversal Validation.
+    {
+        let valid_approval = MakerCheckerApproval {
+            maker_id,
+            checker_id,
+            linked_journal_id: cap_jid,
+            evidence_ref: "chg-1".to_owned(),
+        };
+        let mut tx_dup = begin_scoped_tx_static(&pool, &ctx)
+            .await
+            .expect("tx dup rev");
+        let second_rev_src = ev_id(&ctx, EconomicEventKind::AdjustmentPosted, 0x38);
+        assert!(matches!(
+            svc.post_sandbox_reversal_in_tx(
+                &mut tx_dup,
+                &ctx,
+                second_rev_src,
+                JournalId::from_bytes([0x28; 16]),
+                &valid_approval,
+            )
+            .await,
+            Err(PortError::Conflict(_))
+        ));
+        tx_dup.rollback().await.expect("rb dup rev");
+
+        let mut tx_ror = begin_scoped_tx_static(&pool, &ctx).await.expect("tx ror");
+        let rev_of_rev = MakerCheckerApproval {
+            maker_id,
+            checker_id,
+            linked_journal_id: rev_jid,
+            evidence_ref: "chg-2".to_owned(),
+        };
+        assert!(matches!(
+            svc.post_sandbox_reversal_in_tx(
+                &mut tx_ror,
+                &ctx,
+                ev_id(&ctx, EconomicEventKind::AdjustmentPosted, 0x39),
+                JournalId::from_bytes([0x29; 16]),
+                &rev_of_rev,
+            )
+            .await,
+            Err(PortError::Validation(_))
+        ));
+        tx_ror.rollback().await.expect("rb ror");
+    }
+
+    // 7. Concurrent two-transaction reversal race on refund journal (0x22) with distinct event_ids:
+    // exactly 1 succeeds and 1 fails with Conflict.
+    {
+        let refund_jid = JournalId::from_bytes([0x22; 16]);
+        let barrier = Arc::new(Barrier::new(2));
+        let (ra, rb) = tokio::join!(
+            {
+                let pool = &pool;
+                let svc = &svc;
+                let barrier = Arc::clone(&barrier);
+                let app_a = MakerCheckerApproval {
+                    maker_id,
+                    checker_id,
+                    linked_journal_id: refund_jid,
+                    evidence_ref: "race-a".to_owned(),
+                };
+                async move {
+                    let mut tx = begin_scoped_tx_static(pool, &ctx).await.expect("tx ra");
+                    barrier.wait().await;
+                    let out = svc
+                        .post_sandbox_reversal_in_tx(
+                            &mut tx,
+                            &ctx,
+                            ev_id(&ctx, EconomicEventKind::AdjustmentPosted, 0x41),
+                            JournalId::from_bytes([0x51; 16]),
+                            &app_a,
+                        )
+                        .await;
+                    if out.is_ok() {
+                        tx.commit().await.expect("commit ra");
+                    } else {
+                        tx.rollback().await.expect("rb ra");
+                    }
+                    out
+                }
+            },
+            {
+                let pool = &pool;
+                let svc = &svc;
+                let barrier = Arc::clone(&barrier);
+                let app_b = MakerCheckerApproval {
+                    maker_id,
+                    checker_id,
+                    linked_journal_id: refund_jid,
+                    evidence_ref: "race-b".to_owned(),
+                };
+                async move {
+                    let mut tx = begin_scoped_tx_static(pool, &ctx).await.expect("tx rb");
+                    barrier.wait().await;
+                    let out = svc
+                        .post_sandbox_reversal_in_tx(
+                            &mut tx,
+                            &ctx,
+                            ev_id(&ctx, EconomicEventKind::AdjustmentPosted, 0x42),
+                            JournalId::from_bytes([0x52; 16]),
+                            &app_b,
+                        )
+                        .await;
+                    if out.is_ok() {
+                        tx.commit().await.expect("commit rb");
+                    } else {
+                        tx.rollback().await.expect("rb rb");
+                    }
+                    out
+                }
+            }
+        );
+        match (ra, rb) {
+            (Ok(_), Err(PortError::Conflict(_))) | (Err(PortError::Conflict(_)), Ok(_)) => {}
+            other => panic!("expected 1 Ok and 1 Conflict on concurrent reversal, got {other:?}"),
+        }
+    }
+
+    // 8. Verify persisted counts, reversal provenance, immutable journals/lines, and RLS.
     {
         let mut tx = begin_scoped_tx_static(&pool, &ctx).await.expect("tx chk");
         let j_count: i64 = sqlx::query_scalar("SELECT count(*) FROM app.ledger_journals")
             .fetch_one(&mut *tx)
             .await
             .expect("j_count");
-        assert_eq!(j_count, 3); // capture + refund + settlement (rolled-back refund absent)
+        assert_eq!(j_count, 5); // capture + refund + settlement + rev(cap) + rev(refund)
 
-        let upd_res = sqlx::query("UPDATE app.ledger_lines SET amount_minor = 1")
-            .execute(&mut *tx)
-            .await;
-        assert!(upd_res.is_err());
-        tx.rollback().await.expect("rb chk");
+        let prov = sqlx::query(
+            "SELECT reversal_of_journal_id, reversal_evidence_ref
+             FROM app.ledger_journals WHERE id = $1",
+        )
+        .bind(Uuid::from_bytes(*rev_jid.as_uuid().as_bytes()))
+        .fetch_one(&mut *tx)
+        .await
+        .expect("rev prov");
+        let rev_of: Uuid = prov.get("reversal_of_journal_id");
+        let ev_ref: String = prov.get("reversal_evidence_ref");
+        assert_eq!(rev_of, Uuid::from_bytes(*cap_jid.as_uuid().as_bytes()));
+        assert_eq!(ev_ref, "chg-1");
 
+        // Cross-tenant reversal attempt rejected fail-closed
+        let cross_rev = MakerCheckerApproval {
+            maker_id,
+            checker_id,
+            linked_journal_id: cap_jid,
+            evidence_ref: "chg-x".to_owned(),
+        };
         let mut tx_other = begin_scoped_tx_static(&pool, &other_ctx)
             .await
             .expect("tx other");
+        assert!(matches!(
+            svc.post_sandbox_reversal_in_tx(
+                &mut tx_other,
+                &other_ctx,
+                ev_id(&other_ctx, EconomicEventKind::AdjustmentPosted, 0x43),
+                JournalId::from_bytes([0x53; 16]),
+                &cross_rev,
+            )
+            .await,
+            Err(PortError::Validation(_))
+        ));
         let other_count: i64 = sqlx::query_scalar("SELECT count(*) FROM app.ledger_journals")
             .fetch_one(&mut *tx_other)
             .await
             .expect("other_count");
         assert_eq!(other_count, 0);
         tx_other.rollback().await.expect("rb other");
+
+        let upd_res = sqlx::query("UPDATE app.ledger_lines SET amount_minor = 1")
+            .execute(&mut *tx)
+            .await;
+        assert!(upd_res.is_err());
+        tx.rollback().await.expect("rb chk");
     }
 }
