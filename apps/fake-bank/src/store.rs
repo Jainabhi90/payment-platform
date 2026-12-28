@@ -23,6 +23,7 @@ pub(crate) struct Committed {
 #[derive(Debug)]
 pub(crate) enum StoreError {
     Conflict,
+    InsufficientFunds,
     Unavailable,
 }
 
@@ -62,11 +63,17 @@ impl Store for PgPool {
             .execute(self)
             .await
             .map_err(|error| {
-                if error.as_database_error().and_then(|e| e.code()).as_deref() == Some("23505") {
-                    StoreError::Conflict
-                } else {
-                    StoreError::Unavailable
+                if let Some(db_err) = error.as_database_error() {
+                    if db_err.code().as_deref() == Some("23505") {
+                        return StoreError::Conflict;
+                    }
+                    if db_err.code().as_deref() == Some("23514")
+                        && db_err.constraint() == Some("bank_virtual_balance_sufficient")
+                    {
+                        return StoreError::InsufficientFunds;
+                    }
                 }
+                StoreError::Unavailable
             })?;
         Ok(())
     }

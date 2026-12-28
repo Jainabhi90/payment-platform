@@ -96,6 +96,7 @@ enum Failure {
     Authentication,
     Scope,
     Conflict,
+    InsufficientFunds,
     Unknown,
     Unavailable,
 }
@@ -107,6 +108,7 @@ impl IntoResponse for Failure {
             Self::Authentication => (StatusCode::UNAUTHORIZED, "authentication_failed"),
             Self::Scope => (StatusCode::FORBIDDEN, "scope_mismatch"),
             Self::Conflict => (StatusCode::CONFLICT, "idempotency_conflict"),
+            Self::InsufficientFunds => (StatusCode::UNPROCESSABLE_ENTITY, "insufficient_funds"),
             Self::Unknown => (StatusCode::NOT_FOUND, "operation_unknown"),
             Self::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "outcome_unavailable"),
         };
@@ -122,6 +124,7 @@ impl From<StoreError> for Failure {
     fn from(error: StoreError) -> Self {
         match error {
             StoreError::Conflict => Self::Conflict,
+            StoreError::InsufficientFunds => Self::InsufficientFunds,
             StoreError::Unavailable => Self::Unavailable,
         }
     }

@@ -412,8 +412,8 @@ async fn postgres_http_acceptance_and_fail_closed_guard() {
     assert_eq!(evidence["currency"], "INR");
     assert_eq!(evidence["operation_id"], json!(operation));
 
-    // 5. Over-balance transfer (61 > remaining 60) is rejected by DB balance constraint
-    //    and leaves the failed operation unknown on inquiry.
+    // 5. Over-balance transfer (61 > remaining 60) returns 422 insufficient_funds
+    //    with is_final: false and leaves inquiry unknown (no credit created).
     let op_over = Uuid::from_u128(101);
     let over_transfer = json!({
         "scope": cfg.scope,
@@ -424,7 +424,7 @@ async fn postgres_http_acceptance_and_fail_closed_guard() {
         "amount_minor": "61",
         "currency": "INR"
     });
-    let (status, _, _) = read(
+    let (status, _, body) = read(
         request(
             address,
             init_path,
@@ -436,9 +436,72 @@ async fn postgres_http_acceptance_and_fail_closed_guard() {
     )
     .await;
     assert!(
-        status.contains(" 503 "),
-        "expected 503 on underfunded, got {status}"
+        status.contains(" 422 "),
+        "expected 422 on confirmed insufficient funds, got {status}"
     );
+    let insuff_json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(insuff_json["code"], "insufficient_funds");
+    assert_eq!(insuff_json["is_final"], false);
+    assert!(insuff_json.get("definitive_no_credit").is_none());
+
+    let (inq_status, _, _) = read(
+        request(
+            address,
+            inquiry_path,
+            &serde_json::to_vec(&json!({"scope": cfg.scope, "operation_id": op_over})).unwrap(),
+            &cfg.request_key,
+            "",
+        )
+        .await,
+    )
+    .await;
+    assert!(
+        inq_status.contains(" 404 "),
+        "expected 404 on rejected insufficient-funds operation, got {inq_status}"
+    );
+
+    // 6. Other non-balance DB check violations (debit == credit) remain 503 outcome_unavailable.
+    let mut bad_cfg = cfg.clone();
+    bad_cfg.debit_account = cfg.scope.account_id;
+    let bad_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind bad_cfg");
+    let bad_addr = bad_listener.local_addr().expect("bad local_addr");
+    let bad_pool = sqlx::PgPool::connect(&db_url).await.expect("bad pool");
+    let bad_server = tokio::spawn(async move {
+        axum::serve(bad_listener, router(bad_cfg, bad_pool))
+            .await
+            .unwrap();
+    });
+    let op_self = Uuid::from_u128(102);
+    let self_transfer = json!({
+        "scope": cfg.scope,
+        "operation_id": op_self,
+        "attempt_id": Uuid::from_u128(23),
+        "order_id": Uuid::from_u128(24),
+        "order_reference": "pg-http-self",
+        "amount_minor": "1",
+        "currency": "INR"
+    });
+    let (status, _, body) = read(
+        request(
+            bad_addr,
+            init_path,
+            &serde_json::to_vec(&self_transfer).unwrap(),
+            &cfg.request_key,
+            &format!("Idempotency-Key: {op_self}\r\n"),
+        )
+        .await,
+    )
+    .await;
+    assert!(
+        status.contains(" 503 "),
+        "expected 503 on non-balance check violation, got {status}"
+    );
+    let unavail_json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(unavail_json["code"], "outcome_unavailable");
+    assert_eq!(unavail_json["is_final"], false);
+    bad_server.abort();
 
     server.abort();
 }

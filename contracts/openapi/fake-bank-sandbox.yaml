@@ -5,9 +5,9 @@ info:
   description: >
     Standalone sandbox-only HTTP contract for apps/fake-bank (127.0.0.1:8090).
     Separate from the public gateway API (contracts/openapi/v1-core.yaml).
-    Note: any non-23505 PostgreSQL error (including insufficient-funds check_violation)
-    currently maps to 503 outcome_unavailable (is_final: false) while insufficient-funds
-    outcome policy remains unresolved.
+    Note: confirmed virtual-balance insufficiency (`bank_virtual_balance_sufficient`) maps to
+    422 insufficient_funds (is_final: false); any other PostgreSQL check violation or error
+    maps to 503 outcome_unavailable (is_final: false). Unsigned HTTP errors carry no finality.
 servers:
   - url: http://127.0.0.1:8090
     description: Local sandbox-only fake-bank HTTP process
@@ -42,6 +42,8 @@ paths:
           $ref: "#/components/responses/IdempotencyConflict"
         "413":
           $ref: "#/components/responses/PayloadTooLarge"
+        "422":
+          $ref: "#/components/responses/InsufficientFunds"
         "503":
           $ref: "#/components/responses/OutcomeUnavailable"
   /sandbox/v1/transfers/inquiry:
@@ -86,6 +88,8 @@ paths:
           $ref: "#/components/responses/OperationUnknown"
         "413":
           $ref: "#/components/responses/PayloadTooLarge"
+        "422":
+          $ref: "#/components/responses/InsufficientFunds"
         "503":
           $ref: "#/components/responses/OutcomeUnavailable"
 components:
@@ -245,6 +249,7 @@ components:
           enum: [true]
     FailureEnvelope:
       type: object
+      additionalProperties: false
       required: [code, is_final]
       properties:
         code:
@@ -254,6 +259,7 @@ components:
             - authentication_failed
             - scope_mismatch
             - idempotency_conflict
+            - insufficient_funds
             - operation_unknown
             - outcome_unavailable
         is_final:
@@ -292,8 +298,14 @@ components:
             $ref: "#/components/schemas/FailureEnvelope"
     PayloadTooLarge:
       description: Request body exceeds DefaultBodyLimit (4096 bytes)
+    InsufficientFunds:
+      description: "Confirmed virtual-balance insufficiency (bank_virtual_balance_sufficient); strictly non-final (is_final=false) while durable authenticated rejection policy is pending"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/FailureEnvelope"
     OutcomeUnavailable:
-      description: Storage unavailable or unmapped DB constraint error (including insufficient-funds check_violation while policy is unresolved)
+      description: Storage unavailable or ambiguous DB constraint error (retryable / unknown)
       content:
         application/json:
           schema:
