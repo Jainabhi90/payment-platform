@@ -1,11 +1,12 @@
-//! Focused PostgreSQL integration tests for the `Test`-mode D04 ledger template slice
+//! Focused PostgreSQL integration tests for the `Test`-mode D04 template ledger adapter
 //! (`D04SandboxLedgerService` + `SqlxLedgerRepository`).
 
 use database::{D04SandboxLedgerService, connect_runtime_pool};
-use domain::ledger_policy::MakerCheckerApproval;
+use domain::ledger_policy::{MakerCheckerApproval, PROPOSED_D04_TEMPLATE_VERSION};
 use domain::{
-    Currency, EconomicEventId, EnvironmentMode, EvidenceId, EvidenceNamespace, JournalId, Money,
-    NormalizedEvidence, NormalizedOutcome, PortError, TenantContext, TenantId, Uuid as DomainUuid,
+    Currency, EconomicEventId, EconomicEventIdentity, EconomicEventKind, EnvironmentMode,
+    EvidenceId, EvidenceNamespace, JournalId, Money, NormalizedEvidence, NormalizedOutcome,
+    PortError, TenantContext, TenantId, Uuid as DomainUuid,
 };
 use sqlx::types::Uuid;
 use sqlx::{PgPool, Postgres, Transaction};
@@ -89,6 +90,16 @@ fn verified_evidence(
     }
 }
 
+fn ev_id(ctx: &TenantContext, kind: EconomicEventKind, tag: u8) -> EconomicEventIdentity {
+    EconomicEventIdentity {
+        event_id: EconomicEventId::from_bytes([tag; 16]),
+        tenant_id: ctx.tenant_id(),
+        mode: ctx.mode(),
+        kind,
+        template_version: PROPOSED_D04_TEMPLATE_VERSION,
+    }
+}
+
 #[tokio::test]
 async fn d04_sandbox_ledger_posts_balanced_templates_and_enforces_invariants() {
     let Some(db_url) = require_db_url() else {
@@ -127,11 +138,11 @@ async fn d04_sandbox_ledger_posts_balanced_templates_and_enforces_invariants() {
         res
     };
 
-    // 2. Unverified / Pending / Unknown / Live evidence must fail closed without posting.
+    // 2. Unverified / Pending / Unknown / Live evidence & wrong source_event fail closed.
     {
         let mut tx = begin_scoped_tx_static(&pool, &ctx).await.expect("tx neg");
         let jid = JournalId::from_bytes([0x01; 16]);
-        let eid = EconomicEventId::from_bytes([0x01; 16]);
+        let good_src = ev_id(&ctx, EconomicEventKind::PaymentCaptured, 0x01);
         for bad_ev in [
             verified_evidence(
                 EnvironmentMode::Test,
@@ -163,8 +174,28 @@ async fn d04_sandbox_ledger_posts_balanced_templates_and_enforces_invariants() {
             ),
         ] {
             assert!(matches!(
-                svc.post_verified_capture_in_tx(
-                    &mut tx, &ctx, &bad_ev, &accounts, jid, eid, None, None
+                svc.post_sandbox_capture_template_in_tx(
+                    &mut tx, &ctx, &bad_ev, &accounts, jid, good_src, None, None
+                )
+                .await,
+                Err(PortError::Validation(_))
+            ));
+        }
+        let ok_ev = verified_evidence(
+            EnvironmentMode::Test,
+            NormalizedOutcome::Succeeded,
+            true,
+            10_000,
+            5,
+        );
+        let wrong_kind = ev_id(&ctx, EconomicEventKind::RefundSucceeded, 0x02);
+        let wrong_tenant = ev_id(&other_ctx, EconomicEventKind::PaymentCaptured, 0x03);
+        let mut wrong_ver = good_src;
+        wrong_ver.template_version = 99;
+        for bad_src in [wrong_kind, wrong_tenant, wrong_ver] {
+            assert!(matches!(
+                svc.post_sandbox_capture_template_in_tx(
+                    &mut tx, &ctx, &ok_ev, &accounts, jid, bad_src, None, None
                 )
                 .await,
                 Err(PortError::Validation(_))
@@ -173,7 +204,7 @@ async fn d04_sandbox_ledger_posts_balanced_templates_and_enforces_invariants() {
         tx.rollback().await.expect("rb neg");
     }
 
-    // 3. Verified capture (with fee + tax), idempotent replay, and conflict rejection.
+    // 3. Capture template (with fee + tax), idempotent replay, and conflict rejection.
     let cap_ev = verified_evidence(
         EnvironmentMode::Test,
         NormalizedOutcome::Succeeded,
@@ -182,14 +213,14 @@ async fn d04_sandbox_ledger_posts_balanced_templates_and_enforces_invariants() {
         0x10,
     );
     let cap_jid = JournalId::from_bytes([0x21; 16]);
-    let cap_eid = EconomicEventId::from_bytes([0x31; 16]);
+    let cap_src = ev_id(&ctx, EconomicEventKind::PaymentCaptured, 0x31);
     let fee = Some(Money::inr(2_000).expect("fee"));
     let tax = Some(Money::inr(360).expect("tax"));
     {
         let mut tx = begin_scoped_tx_static(&pool, &ctx).await.expect("tx cap");
         let posted = svc
-            .post_verified_capture_in_tx(
-                &mut tx, &ctx, &cap_ev, &accounts, cap_jid, cap_eid, fee, tax,
+            .post_sandbox_capture_template_in_tx(
+                &mut tx, &ctx, &cap_ev, &accounts, cap_jid, cap_src, fee, tax,
             )
             .await
             .expect("post capture");
@@ -197,13 +228,13 @@ async fn d04_sandbox_ledger_posts_balanced_templates_and_enforces_invariants() {
 
         // Idempotent replay returns same JournalId.
         let replay = svc
-            .post_verified_capture_in_tx(
+            .post_sandbox_capture_template_in_tx(
                 &mut tx,
                 &ctx,
                 &cap_ev,
                 &accounts,
                 JournalId::from_bytes([0x99; 16]),
-                cap_eid,
+                cap_src,
                 fee,
                 tax,
             )
@@ -213,15 +244,15 @@ async fn d04_sandbox_ledger_posts_balanced_templates_and_enforces_invariants() {
 
         // Conflicting lines with same event_id rejected.
         assert!(matches!(
-            svc.post_verified_capture_in_tx(
+            svc.post_sandbox_capture_template_in_tx(
                 &mut tx,
                 &ctx,
                 &cap_ev,
                 &accounts,
                 JournalId::from_bytes([0x98; 16]),
-                cap_eid,
+                cap_src,
                 None,
-                None
+                None,
             )
             .await,
             Err(PortError::Conflict(_))
@@ -229,7 +260,9 @@ async fn d04_sandbox_ledger_posts_balanced_templates_and_enforces_invariants() {
         tx.commit().await.expect("commit cap");
     }
 
-    // 4. Verified refund, verified settlement, and maker-checker reversal.
+    // 4. Refund template, settlement template, and DB-backed maker-checker reversal.
+    let rev_eid = EconomicEventId::from_bytes([0x35; 16]);
+    let rev_jid = JournalId::from_bytes([0x25; 16]);
     {
         let mut tx = begin_scoped_tx_static(&pool, &ctx)
             .await
@@ -241,13 +274,14 @@ async fn d04_sandbox_ledger_posts_balanced_templates_and_enforces_invariants() {
             25_000,
             0x11,
         );
-        svc.post_verified_refund_in_tx(
+        let ref_jid = JournalId::from_bytes([0x22; 16]);
+        svc.post_sandbox_refund_template_in_tx(
             &mut tx,
             &ctx,
             &ref_ev,
             &accounts,
-            JournalId::from_bytes([0x22; 16]),
-            EconomicEventId::from_bytes([0x32; 16]),
+            ref_jid,
+            ev_id(&ctx, EconomicEventKind::RefundSucceeded, 0x32),
         )
         .await
         .expect("post refund");
@@ -259,35 +293,18 @@ async fn d04_sandbox_ledger_posts_balanced_templates_and_enforces_invariants() {
             72_640,
             0x12,
         );
-        svc.post_verified_settlement_in_tx(
+        svc.post_sandbox_settlement_template_in_tx(
             &mut tx,
             &ctx,
             &set_ev,
             &accounts,
             JournalId::from_bytes([0x23; 16]),
-            EconomicEventId::from_bytes([0x33; 16]),
+            ev_id(&ctx, EconomicEventKind::SettlementPaidOut, 0x33),
         )
         .await
         .expect("post settlement");
 
-        let cap_lines = domain::ledger_policy::build_proposed_capture_journal(
-            cap_jid,
-            ctx,
-            domain::EconomicEventIdentity {
-                event_id: cap_eid,
-                tenant_id: ctx.tenant_id(),
-                mode: EnvironmentMode::Test,
-                kind: domain::EconomicEventKind::PaymentCaptured,
-                template_version: 1,
-            },
-            &accounts,
-            Money::inr(100_000).expect("gross"),
-            fee,
-            tax,
-        )
-        .expect("cap lines")
-        .lines;
-
+        // Same-actor approval rejected.
         let same_actor = MakerCheckerApproval {
             maker_id: DomainUuid::from_bytes([0xaa; 16]),
             checker_id: DomainUuid::from_bytes([0xaa; 16]),
@@ -295,10 +312,9 @@ async fn d04_sandbox_ledger_posts_balanced_templates_and_enforces_invariants() {
             evidence_ref: "case-rev-1".to_owned(),
         };
         assert!(matches!(
-            svc.post_approved_reversal_in_tx(
+            svc.post_sandbox_reversal_in_tx(
                 &mut tx,
                 &ctx,
-                &cap_lines,
                 &same_actor,
                 JournalId::from_bytes([0x24; 16]),
                 EconomicEventId::from_bytes([0x34; 16]),
@@ -307,26 +323,98 @@ async fn d04_sandbox_ledger_posts_balanced_templates_and_enforces_invariants() {
             Err(PortError::Validation(_))
         ));
 
+        // Nonexistent linked_journal_id rejected.
+        let missing_journal = MakerCheckerApproval {
+            maker_id: DomainUuid::from_bytes([0xaa; 16]),
+            checker_id: DomainUuid::from_bytes([0xbb; 16]),
+            linked_journal_id: JournalId::from_bytes([0xee; 16]),
+            evidence_ref: "case-rev-missing".to_owned(),
+        };
+        assert!(matches!(
+            svc.post_sandbox_reversal_in_tx(
+                &mut tx,
+                &ctx,
+                &missing_journal,
+                JournalId::from_bytes([0x27; 16]),
+                EconomicEventId::from_bytes([0x37; 16]),
+            )
+            .await,
+            Err(PortError::Validation(_))
+        ));
+
+        // Valid reversal reads persisted capture lines from DB.
         let approval = MakerCheckerApproval {
             maker_id: DomainUuid::from_bytes([0xaa; 16]),
             checker_id: DomainUuid::from_bytes([0xbb; 16]),
             linked_journal_id: cap_jid,
             evidence_ref: "case-rev-1".to_owned(),
         };
-        svc.post_approved_reversal_in_tx(
-            &mut tx,
-            &ctx,
-            &cap_lines,
-            &approval,
-            JournalId::from_bytes([0x25; 16]),
-            EconomicEventId::from_bytes([0x35; 16]),
-        )
-        .await
-        .expect("post reversal");
+        let posted_rev = svc
+            .post_sandbox_reversal_in_tx(&mut tx, &ctx, &approval, rev_jid, rev_eid)
+            .await
+            .expect("post reversal");
+        assert_eq!(posted_rev, rev_jid);
+
+        // Idempotent replay of identical reversal succeeds; conflicting target with same event_id fails.
+        let replay_rev = svc
+            .post_sandbox_reversal_in_tx(
+                &mut tx,
+                &ctx,
+                &approval,
+                JournalId::from_bytes([0x97; 16]),
+                rev_eid,
+            )
+            .await
+            .expect("replay reversal");
+        assert_eq!(replay_rev, rev_jid);
+
+        let conflicting_target = MakerCheckerApproval {
+            maker_id: DomainUuid::from_bytes([0xaa; 16]),
+            checker_id: DomainUuid::from_bytes([0xbb; 16]),
+            linked_journal_id: ref_jid,
+            evidence_ref: "case-rev-conflict".to_owned(),
+        };
+        assert!(matches!(
+            svc.post_sandbox_reversal_in_tx(
+                &mut tx,
+                &ctx,
+                &conflicting_target,
+                JournalId::from_bytes([0x96; 16]),
+                rev_eid,
+            )
+            .await,
+            Err(PortError::Conflict(_))
+        ));
+
         tx.commit().await.expect("commit ref+set+rev");
     }
 
-    // 5. Transaction rollback leaves zero committed rows.
+    // 5. Cross-tenant reversal against ctx's cap_jid must be rejected.
+    {
+        let mut tx_other = begin_scoped_tx_static(&pool, &other_ctx)
+            .await
+            .expect("tx other rev");
+        let cross_tenant_approval = MakerCheckerApproval {
+            maker_id: DomainUuid::from_bytes([0xaa; 16]),
+            checker_id: DomainUuid::from_bytes([0xbb; 16]),
+            linked_journal_id: cap_jid,
+            evidence_ref: "case-rev-cross".to_owned(),
+        };
+        assert!(matches!(
+            svc.post_sandbox_reversal_in_tx(
+                &mut tx_other,
+                &other_ctx,
+                &cross_tenant_approval,
+                JournalId::from_bytes([0x28; 16]),
+                EconomicEventId::from_bytes([0x38; 16]),
+            )
+            .await,
+            Err(PortError::Validation(_))
+        ));
+        tx_other.rollback().await.expect("rb other rev");
+    }
+
+    // 6. Transaction rollback leaves zero committed rows.
     {
         let mut tx = begin_scoped_tx_static(&pool, &ctx).await.expect("tx rb");
         let rb_ev = verified_evidence(
@@ -336,20 +424,20 @@ async fn d04_sandbox_ledger_posts_balanced_templates_and_enforces_invariants() {
             5_000,
             0x13,
         );
-        svc.post_verified_refund_in_tx(
+        svc.post_sandbox_refund_template_in_tx(
             &mut tx,
             &ctx,
             &rb_ev,
             &accounts,
             JournalId::from_bytes([0x26; 16]),
-            EconomicEventId::from_bytes([0x36; 16]),
+            ev_id(&ctx, EconomicEventKind::RefundSucceeded, 0x36),
         )
         .await
         .expect("post before rb");
         tx.rollback().await.expect("rollback");
     }
 
-    // 6. Verify persisted counts, immutable journals/lines, and cross-tenant RLS isolation.
+    // 7. Verify persisted counts, immutable journals/lines, and cross-tenant RLS isolation.
     {
         let mut tx = begin_scoped_tx_static(&pool, &ctx).await.expect("tx chk");
         let j_count: i64 = sqlx::query_scalar("SELECT count(*) FROM app.ledger_journals")
