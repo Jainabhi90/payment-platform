@@ -371,6 +371,12 @@ impl InquiryAuthenticator for FakeBankInquiryAuthenticator {
         expected: &ExpectedInquiry,
         signed_response: &[u8],
     ) -> Result<InquiryClaims, AuthenticationFailed> {
+        if expected.payment.tenant.mode() != EnvironmentMode::Test
+            || expected.namespace.mode != EnvironmentMode::Test
+        {
+            return Err(AuthenticationFailed);
+        }
+
         let mut lines = signed_response.splitn(4, |&b| b == b'\n');
         let ts_str = std::str::from_utf8(lines.next().ok_or(AuthenticationFailed)?)
             .map_err(|_| AuthenticationFailed)?;
