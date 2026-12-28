@@ -12,11 +12,15 @@ use argon2::password_hash::rand_core::OsRng;
 use argon2::{Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version};
 use domain::{EnvironmentMode, TenantContext};
 
-/// Hashes a non-empty synthetic secret using Argon2id v1.3.
+const MAX_SECRET_BYTES: usize = 256;
+const MAX_PHC_HASH_BYTES: usize = 256;
+const MAX_BEARER_TOKEN_BYTES: usize = 320;
+
+/// Hashes a non-empty synthetic secret (1..=256 bytes) using Argon2id v1.3 (`Params::DEFAULT`).
 pub fn hash_secret_argon2id(secret: &str) -> Result<String, AppError> {
-    if secret.trim().is_empty() {
+    if secret.trim().is_empty() || secret.len() > MAX_SECRET_BYTES {
         return Err(AppError::Validation {
-            message: "credential secret must not be blank".to_owned(),
+            message: "credential secret must be 1..=256 non-blank bytes".to_owned(),
             fields: Vec::new(),
         });
     }
@@ -28,18 +32,36 @@ pub fn hash_secret_argon2id(secret: &str) -> Result<String, AppError> {
         .map_err(|_| AppError::Internal("argon2id hashing failed".to_owned()))
 }
 
-/// Verifies a synthetic secret against a stored Argon2id PHC hash string.
+/// Verifies a synthetic secret against a stored Argon2id v1.3 PHC hash string,
+/// enforcing bounded input lengths and exact `Params::DEFAULT` (`m=19456,t=2,p=1`)
+/// before running verification.
 pub fn verify_secret_argon2id(secret: &str, phc_hash: &str) -> bool {
-    if secret.trim().is_empty() {
+    if secret.trim().is_empty()
+        || secret.len() > MAX_SECRET_BYTES
+        || phc_hash.is_empty()
+        || phc_hash.len() > MAX_PHC_HASH_BYTES
+    {
         return false;
     }
     let Ok(parsed) = PasswordHash::new(phc_hash) else {
         return false;
     };
-    if parsed.algorithm != argon2::Algorithm::Argon2id.ident() {
+    if parsed.algorithm != Algorithm::Argon2id.ident() {
         return false;
     }
-    Argon2::default()
+    if parsed.version != Some(u32::from(Version::V0x13)) {
+        return false;
+    }
+    let Ok(params) = Params::try_from(&parsed) else {
+        return false;
+    };
+    if params.m_cost() != Params::DEFAULT.m_cost()
+        || params.t_cost() != Params::DEFAULT.t_cost()
+        || params.p_cost() != Params::DEFAULT.p_cost()
+    {
+        return false;
+    }
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, Params::DEFAULT)
         .verify_password(secret.as_bytes(), &parsed)
         .is_ok()
 }
@@ -72,6 +94,7 @@ impl InMemorySandboxAuthResolver {
     }
 
     /// Registers a synthetic `Test`-mode credential, hashing `secret` with Argon2id.
+    /// Rejects duplicate `key_prefix` registrations (including cross-tenant collisions).
     pub fn register_test_credential(
         &mut self,
         key_prefix: impl Into<String>,
@@ -85,12 +108,20 @@ impl InMemorySandboxAuthResolver {
             });
         }
         let prefix = key_prefix.into();
-        if !prefix.starts_with("pk_test_") || prefix.contains('.') || prefix.len() < 12 {
+        if !prefix.starts_with("pk_test_")
+            || prefix.contains('.')
+            || prefix.len() < 12
+            || prefix.len() > 64
+        {
             return Err(AppError::Validation {
-                message: "sandbox key_prefix must start with 'pk_test_' and contain no '.'"
-                    .to_owned(),
+                message:
+                    "sandbox key_prefix must be 12..=64 chars starting with 'pk_test_' without '.'"
+                        .to_owned(),
                 fields: Vec::new(),
             });
+        }
+        if self.credentials.contains_key(&prefix) {
+            return Err(AppError::IdempotencyConflict);
         }
         let hash = hash_secret_argon2id(secret)?;
         self.credentials.insert(
@@ -107,6 +138,11 @@ impl InMemorySandboxAuthResolver {
 impl AuthResolver for InMemorySandboxAuthResolver {
     async fn resolve_bearer(&self, bearer_token: &str) -> Result<TenantContext, AppError> {
         let token = bearer_token.trim();
+        if token.len() > MAX_BEARER_TOKEN_BYTES {
+            return Err(AppError::Unauthorized(
+                "invalid sandbox credential".to_owned(),
+            ));
+        }
         let Some((prefix, secret)) = token.split_once('.') else {
             return Err(AppError::Unauthorized(
                 "invalid sandbox credential".to_owned(),
