@@ -19,6 +19,7 @@ use domain::{
 use hmac::{Hmac, KeyInit, Mac};
 use reqwest::Client;
 use reqwest::redirect::Policy;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::SignedInquiryTransport;
@@ -27,6 +28,59 @@ const HEADER_TIMESTAMP: &str = "x-fake-bank-timestamp";
 const HEADER_SIGNATURE: &str = "x-fake-bank-signature";
 const HEADER_KEY_ID: &str = "x-fake-bank-key-id";
 const DEFAULT_MAX_TIMEOUT_MS: u64 = 30_000;
+
+#[derive(Serialize)]
+struct RequestScope {
+    tenant_id: String,
+    provider: String,
+    account_id: String,
+    mode: &'static str,
+}
+
+#[derive(Serialize)]
+struct InitiateRequest {
+    scope: RequestScope,
+    operation_id: String,
+    attempt_id: String,
+    order_id: String,
+    order_reference: String,
+    amount_minor: String,
+    currency: &'static str,
+}
+
+#[derive(Serialize)]
+struct InquiryRequest {
+    scope: RequestScope,
+    operation_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignedEvidenceScope {
+    tenant_id: String,
+    provider: String,
+    account_id: String,
+    mode: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignedEvidenceBody {
+    scope: SignedEvidenceScope,
+    source: String,
+    key_id: String,
+    beneficiary: String,
+    operation_id: String,
+    attempt_id: String,
+    order_id: String,
+    order_reference: String,
+    amount_minor: String,
+    currency: String,
+    provider_credit_id: String,
+    signed_at: u64,
+    outcome: String,
+    is_final: bool,
+}
 
 const MAX_RESPONSE_BYTES: usize = 16_384;
 
@@ -140,17 +194,22 @@ impl ProviderPort for FakeBankHttpAdapter {
         }
 
         let op_str = cmd.operation_id.to_string();
-        let body = format!(
-            "{{\"scope\":{{\"tenant_id\":{},\"provider\":{},\"account_id\":{},\"mode\":\"test\"}},\"operation_id\":{},\"attempt_id\":{},\"order_id\":{},\"order_reference\":{},\"amount_minor\":{},\"currency\":\"INR\"}}",
-            json_str(&cmd.tenant.tenant_id().to_string()),
-            json_str(&self.config.provider_key),
-            json_str(&self.config.account_id.to_string()),
-            json_str(&op_str),
-            json_str(&cmd.attempt_id.to_string()),
-            json_str(&cmd.order_id.to_string()),
-            json_str(&cmd.order_ref),
-            json_str(&cmd.amount.to_digit_string()),
-        );
+        let req_payload = InitiateRequest {
+            scope: RequestScope {
+                tenant_id: cmd.tenant.tenant_id().to_string(),
+                provider: self.config.provider_key.clone(),
+                account_id: self.config.account_id.to_string(),
+                mode: "test",
+            },
+            operation_id: op_str.clone(),
+            attempt_id: cmd.attempt_id.to_string(),
+            order_id: cmd.order_id.to_string(),
+            order_reference: cmd.order_ref,
+            amount_minor: cmd.amount.to_digit_string(),
+            currency: "INR",
+        };
+        let body = serde_json::to_string(&req_payload)
+            .map_err(|e| PortError::Validation(format!("failed to serialize request: {e}")))?;
         let (ts, sig) = self.sign_request(body.as_bytes())?;
         let url = format!("{}/sandbox/v1/transfers", self.config.base_url);
 
@@ -235,13 +294,17 @@ impl SignedInquiryTransport for FakeBankHttpAdapter {
             ));
         }
 
-        let body = format!(
-            "{{\"scope\":{{\"tenant_id\":{},\"provider\":{},\"account_id\":{},\"mode\":\"test\"}},\"operation_id\":{}}}",
-            json_str(&query.tenant.tenant_id().to_string()),
-            json_str(&self.config.provider_key),
-            json_str(&self.config.account_id.to_string()),
-            json_str(&query.operation_id.to_string()),
-        );
+        let req_payload = InquiryRequest {
+            scope: RequestScope {
+                tenant_id: query.tenant.tenant_id().to_string(),
+                provider: self.config.provider_key.clone(),
+                account_id: self.config.account_id.to_string(),
+                mode: "test",
+            },
+            operation_id: query.operation_id.to_string(),
+        };
+        let body = serde_json::to_string(&req_payload)
+            .map_err(|e| PortError::Validation(format!("failed to serialize inquiry: {e}")))?;
         let (ts, sig) = self.sign_request(body.as_bytes())?;
         let url = format!("{}/sandbox/v1/transfers/inquiry", self.config.base_url);
 
@@ -329,47 +392,32 @@ impl InquiryAuthenticator for FakeBankInquiryAuthenticator {
         mac.verify_slice(&sig_bytes)
             .map_err(|_| AuthenticationFailed)?;
 
-        let json = std::str::from_utf8(raw_body).map_err(|_| AuthenticationFailed)?;
         let ts_num = ts_str.parse::<u64>().map_err(|_| AuthenticationFailed)?;
+        let decoded: SignedEvidenceBody =
+            serde_json::from_slice(raw_body).map_err(|_| AuthenticationFailed)?;
 
-        let source = extract_json_str(json, "source").ok_or(AuthenticationFailed)?;
-        let body_kid = extract_json_str(json, "key_id").ok_or(AuthenticationFailed)?;
-        let tenant_str = extract_json_str(json, "tenant_id").ok_or(AuthenticationFailed)?;
-        let provider = extract_json_str(json, "provider").ok_or(AuthenticationFailed)?;
-        let account_str = extract_json_str(json, "account_id").ok_or(AuthenticationFailed)?;
-        let mode_str = extract_json_str(json, "mode").ok_or(AuthenticationFailed)?;
-        let beneficiary = extract_json_str(json, "beneficiary").ok_or(AuthenticationFailed)?;
-        let op_str = extract_json_str(json, "operation_id").ok_or(AuthenticationFailed)?;
-        let att_str = extract_json_str(json, "attempt_id").ok_or(AuthenticationFailed)?;
-        let ord_str = extract_json_str(json, "order_id").ok_or(AuthenticationFailed)?;
-        let ord_ref = extract_json_str(json, "order_reference").ok_or(AuthenticationFailed)?;
-        let amount_str = extract_json_str(json, "amount_minor").ok_or(AuthenticationFailed)?;
-        let currency = extract_json_str(json, "currency").ok_or(AuthenticationFailed)?;
-        let credit_id = extract_json_str(json, "provider_credit_id").ok_or(AuthenticationFailed)?;
-        let outcome = extract_json_str(json, "outcome").ok_or(AuthenticationFailed)?;
-        let signed_at = extract_json_u64(json, "signed_at").ok_or(AuthenticationFailed)?;
-        let is_final = extract_json_bool(json, "is_final").ok_or(AuthenticationFailed)?;
-
-        if source != expected.source
-            || body_kid != expected.key_id
-            || mode_str != "test"
-            || tenant_str != expected.payment.tenant.tenant_id().to_string()
-            || provider != expected.namespace.provider
-            || account_str != expected.namespace.account_ref
-            || beneficiary != expected.payment.beneficiary
-            || op_str != expected.payment.operation_id.to_string()
-            || att_str != expected.payment.attempt_id.to_string()
-            || ord_str != expected.payment.order_id.to_string()
-            || ord_ref != expected.payment.order_reference
-            || outcome != "succeeded"
-            || !is_final
-            || signed_at != ts_num
+        if decoded.source != expected.source
+            || decoded.key_id != expected.key_id
+            || decoded.scope.mode != "test"
+            || decoded.scope.tenant_id != expected.payment.tenant.tenant_id().to_string()
+            || decoded.scope.provider != expected.namespace.provider
+            || decoded.scope.account_id != expected.namespace.account_ref
+            || decoded.beneficiary != expected.payment.beneficiary
+            || decoded.operation_id != expected.payment.operation_id.to_string()
+            || decoded.attempt_id != expected.payment.attempt_id.to_string()
+            || decoded.order_id != expected.payment.order_id.to_string()
+            || decoded.order_reference != expected.payment.order_reference
+            || decoded.currency != "INR"
+            || decoded.provider_credit_id.trim().is_empty()
+            || decoded.outcome != "succeeded"
+            || !decoded.is_final
+            || decoded.signed_at != ts_num
         {
             return Err(AuthenticationFailed);
         }
 
-        let amount =
-            Money::from_digit_str(&amount_str, Currency::Inr).map_err(|_| AuthenticationFailed)?;
+        let amount = Money::from_digit_str(&decoded.amount_minor, Currency::Inr)
+            .map_err(|_| AuthenticationFailed)?;
         if amount != expected.amount {
             return Err(AuthenticationFailed);
         }
@@ -378,7 +426,7 @@ impl InquiryAuthenticator for FakeBankInquiryAuthenticator {
         let evidence_id_bytes: [u8; 16] = raw_sha256[..16]
             .try_into()
             .map_err(|_| AuthenticationFailed)?;
-        let signed_rfc3339 = contracts::format_unix_secs_rfc3339(signed_at);
+        let signed_rfc3339 = contracts::format_unix_secs_rfc3339(decoded.signed_at);
         let observed = now_rfc3339().map_err(|_| AuthenticationFailed)?;
 
         Ok(InquiryClaims {
@@ -387,12 +435,12 @@ impl InquiryAuthenticator for FakeBankInquiryAuthenticator {
                 operation_id: expected.payment.operation_id,
                 attempt_id: expected.payment.attempt_id,
                 order_id: expected.payment.order_id,
-                order_reference: ord_ref,
-                beneficiary,
+                order_reference: decoded.order_reference,
+                beneficiary: decoded.beneficiary,
             },
             evidence: NormalizedEvidence {
                 evidence_id: EvidenceId::from_bytes(evidence_id_bytes),
-                provider_credit_id: credit_id,
+                provider_credit_id: decoded.provider_credit_id,
                 namespace: expected.namespace.clone(),
                 outcome: NormalizedOutcome::Succeeded,
                 is_final: true,
@@ -402,10 +450,10 @@ impl InquiryAuthenticator for FakeBankInquiryAuthenticator {
                 provider_timestamp_rfc3339: Some(signed_rfc3339),
                 observed_at_rfc3339: observed,
             },
-            source,
-            key_id: body_kid,
-            signed_at,
-            currency_code: currency,
+            source: decoded.source,
+            key_id: decoded.key_id,
+            signed_at: decoded.signed_at,
+            currency_code: decoded.currency,
             definitive_no_credit: false,
         })
     }
@@ -510,72 +558,4 @@ fn now_rfc3339() -> Result<String, PortError> {
         .map_err(|_| PortError::Internal("clock before UNIX_EPOCH".to_owned()))?
         .as_secs();
     Ok(contracts::format_unix_secs_rfc3339(secs))
-}
-
-fn json_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-fn extract_json_str(json: &str, key: &str) -> Option<String> {
-    let pat = format!("\"{key}\":\"");
-    let start = json.find(&pat)? + pat.len();
-    let mut out = String::new();
-    let mut chars = json[start..].chars();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => return Some(out),
-            '\\' => match chars.next()? {
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                '/' => out.push('/'),
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                _ => return None,
-            },
-            c => out.push(c),
-        }
-    }
-    None
-}
-
-fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
-    let pat = format!("\"{key}\":");
-    let start = json.find(&pat)? + pat.len();
-    let rest = json[start..].trim_start();
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() {
-        return None;
-    }
-    digits.parse::<u64>().ok()
-}
-
-fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
-    let pat = format!("\"{key}\":");
-    let start = json.find(&pat)? + pat.len();
-    let rest = json[start..].trim_start();
-    if rest.starts_with("true") {
-        Some(true)
-    } else if rest.starts_with("false") {
-        Some(false)
-    } else {
-        None
-    }
 }

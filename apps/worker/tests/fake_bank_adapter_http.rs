@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use domain::payment::evidence::{
-    AuthenticationFailed, ExpectedInquiry, InquiryAuthenticator, PaymentIdentity,
+    AuthenticationFailed, ExpectedInquiry, InquiryAuthenticator, InquiryObservation,
+    InquiryTimePolicy, PaymentIdentity, verify_inquiry,
 };
 use domain::{
     AttemptId, EnvironmentMode, EvidenceNamespace, InitiatePaymentCmd, InquirePaymentQuery, Money,
@@ -306,6 +307,23 @@ async fn fake_bank_adapter_handles_pending_nonfinal_422_conflict_and_signed_inqu
     assert!(claims.evidence.is_final);
     assert_eq!(claims.evidence.provider_credit_id, credit_id.to_string());
 
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    let obs = verify_inquiry(
+        &auth,
+        &expected,
+        InquiryTimePolicy {
+            now: now_secs,
+            max_age: 300,
+            max_future_skew: 60,
+        },
+        &signed,
+    )
+    .expect("verify_inquiry round-trip");
+    assert!(matches!(obs, InquiryObservation::Final(_)));
+
     // Tampered signed bytes must fail authentication.
     let mut tampered = signed.clone();
     let last = tampered.len() - 2;
@@ -342,4 +360,161 @@ async fn fake_bank_adapter_handles_pending_nonfinal_422_conflict_and_signed_inqu
     ));
 
     server.abort();
+}
+
+fn frame_signed_response(key: &[u8; 32], ts: &str, key_id: &str, raw_json: &str) -> Vec<u8> {
+    let mut mac = HmacSha256::new_from_slice(key).expect("hmac");
+    mac.update(ts.as_bytes());
+    mac.update(b".");
+    mac.update(raw_json.as_bytes());
+    let bytes = mac.finalize().into_bytes();
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut sig = String::with_capacity(64);
+    for b in bytes {
+        sig.push(char::from(HEX[usize::from(b >> 4)]));
+        sig.push(char::from(HEX[usize::from(b & 15)]));
+    }
+    format!("{ts}\n{sig}\n{key_id}\n{raw_json}").into_bytes()
+}
+
+#[test]
+fn strict_structural_inquiry_decoding_rejects_malformed_duplicate_unknown_and_spoofed_json() {
+    let tenant_id = TenantId::from_bytes([1; 16]);
+    let account_id = DomainUuid::from_bytes([2; 16]);
+    let operation_id = OperationId::from_bytes([3; 16]);
+    let attempt_id = AttemptId::from_bytes([4; 16]);
+    let order_id = OrderId::from_bytes([5; 16]);
+    let credit_id = DomainUuid::from_bytes([6; 16]);
+    let inquiry_key = [88_u8; 32];
+    let ts = "1798156800";
+
+    let expected = ExpectedInquiry {
+        payment: PaymentIdentity {
+            tenant: TenantContext::new(tenant_id, EnvironmentMode::Test),
+            operation_id,
+            attempt_id,
+            order_id,
+            order_reference: "ord-strict".to_owned(),
+            beneficiary: account_id.to_string(),
+        },
+        namespace: EvidenceNamespace {
+            provider: "fake-one".to_owned(),
+            account_ref: account_id.to_string(),
+            mode: EnvironmentMode::Test,
+        },
+        amount: Money::inr(15_000).expect("15000"),
+        source: "fake-bank-local".to_owned(),
+        key_id: "k-test".to_owned(),
+    };
+    let auth = FakeBankInquiryAuthenticator { inquiry_key };
+
+    let valid_json = format!(
+        r#"{{"scope":{{"tenant_id":"{tenant_id}","provider":"fake-one","account_id":"{account_id}","mode":"test"}},"source":"fake-bank-local","key_id":"k-test","beneficiary":"{account_id}","operation_id":"{operation_id}","attempt_id":"{attempt_id}","order_id":"{order_id}","order_reference":"ord-strict","amount_minor":"15000","currency":"INR","provider_credit_id":"{credit_id}","signed_at":1798156800,"outcome":"succeeded","is_final":true}}"#,
+    );
+    let valid_framed = frame_signed_response(&inquiry_key, ts, "k-test", &valid_json);
+    assert!(matches!(
+        verify_inquiry(
+            &auth,
+            &expected,
+            InquiryTimePolicy {
+                now: 1798156805,
+                max_age: 300,
+                max_future_skew: 60,
+            },
+            &valid_framed,
+        ),
+        Ok(InquiryObservation::Final(_))
+    ));
+
+    // Unknown top-level field
+    let unknown_top = valid_json.replacen(r#""is_final":true"#, r#""is_final":true,"extra":1"#, 1);
+    assert_eq!(
+        auth.authenticate(
+            &expected,
+            &frame_signed_response(&inquiry_key, ts, "k-test", &unknown_top)
+        ),
+        Err(AuthenticationFailed)
+    );
+
+    // Unknown nested scope field (spoofed field)
+    let unknown_scope = valid_json.replacen(r#""mode":"test""#, r#""mode":"test","spoof":"x""#, 1);
+    assert_eq!(
+        auth.authenticate(
+            &expected,
+            &frame_signed_response(&inquiry_key, ts, "k-test", &unknown_scope)
+        ),
+        Err(AuthenticationFailed)
+    );
+
+    // Duplicate key
+    let dup_key = valid_json.replacen(
+        r#""outcome":"succeeded""#,
+        r#""outcome":"failed","outcome":"succeeded""#,
+        1,
+    );
+    assert_eq!(
+        auth.authenticate(
+            &expected,
+            &frame_signed_response(&inquiry_key, ts, "k-test", &dup_key)
+        ),
+        Err(AuthenticationFailed)
+    );
+
+    // Missing field
+    let missing_field = valid_json.replacen(r#","is_final":true"#, "", 1);
+    assert_eq!(
+        auth.authenticate(
+            &expected,
+            &frame_signed_response(&inquiry_key, ts, "k-test", &missing_field)
+        ),
+        Err(AuthenticationFailed)
+    );
+
+    // Wrong JSON types
+    let wrong_types = [
+        valid_json.replacen(
+            r#""signed_at":1798156800"#,
+            r#""signed_at":"1798156800""#,
+            1,
+        ),
+        valid_json.replacen(r#""is_final":true"#, r#""is_final":"true""#, 1),
+        valid_json.replacen(r#""amount_minor":"15000""#, r#""amount_minor":15000"#, 1),
+    ];
+    for bad in wrong_types {
+        assert_eq!(
+            auth.authenticate(
+                &expected,
+                &frame_signed_response(&inquiry_key, ts, "k-test", &bad)
+            ),
+            Err(AuthenticationFailed)
+        );
+    }
+
+    // Wrong scoped tenant/mode/currency/amount/operation/provider/account
+    let wrong_scope_or_money = [
+        valid_json.replacen(
+            &tenant_id.to_string(),
+            &TenantId::from_bytes([99; 16]).to_string(),
+            1,
+        ),
+        valid_json.replacen(r#""mode":"test""#, r#""mode":"live""#, 1),
+        valid_json.replacen(r#""currency":"INR""#, r#""currency":"USD""#, 1),
+        valid_json.replacen(r#""amount_minor":"15000""#, r#""amount_minor":"15001""#, 1),
+        valid_json.replacen(r#""provider":"fake-one""#, r#""provider":"fake-two""#, 1),
+        valid_json.replacen(
+            &operation_id.to_string(),
+            &OperationId::from_bytes([99; 16]).to_string(),
+            1,
+        ),
+        "not-json-at-all".to_owned(),
+    ];
+    for bad in wrong_scope_or_money {
+        assert_eq!(
+            auth.authenticate(
+                &expected,
+                &frame_signed_response(&inquiry_key, ts, "k-test", &bad)
+            ),
+            Err(AuthenticationFailed)
+        );
+    }
 }
