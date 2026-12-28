@@ -163,3 +163,5 @@ define_uuid_id!(AccountId);
 define_uuid_id!(OutboxEventId);
 define_uuid_id!(PaymentLinkId);
 define_uuid_id!(PaymentLinkReservationId);
+define_uuid_id!(SettlementBatchLineId);
+define_uuid_id!(SettlementObservationId);

@@ -5,6 +5,7 @@ pub mod money;
 pub mod payment;
 pub mod payment_link;
 pub mod ports;
+pub mod settlement_allocation;
 pub mod state;
 pub mod tenant;
 
@@ -15,7 +16,7 @@ pub use evidence::{
 pub use id::{
     AccountId, AttemptId, EconomicEventId, EvidenceId, IdParseError, IntentId, JournalId,
     OperationId, OrderId, OutboxEventId, PaymentLinkId, PaymentLinkReservationId, RefundId,
-    TenantId, Uuid,
+    SettlementBatchLineId, SettlementObservationId, TenantId, Uuid,
 };
 pub use money::{Currency, CurrencyParseError, MAX_MONEY_MINOR, Money, MoneyError};
 pub use payment_link::{
@@ -26,6 +27,11 @@ pub use ports::{
     InitiatePaymentCmd, InitiateRefundCmd, InquirePaymentQuery, InquireRefundQuery,
     JournalDirection, JournalEntryInput, JournalLineInput, LedgerTxPort, LedgerValidationError,
     NormalizedProviderResponse, PortError, ProviderCapabilities, ProviderPort,
+};
+pub use settlement_allocation::{
+    AllocationPairing, ExpectedBatchLine, SettlementAllocationError, SettlementObservation,
+    SettlementObservationKind, ValidatedAllocationSummary, validate_many_to_one_allocation,
+    validate_one_to_one_allocation,
 };
 pub use state::{
     AttemptStatus, IntentStatus, InvalidStateTransition, OrderStatus, ReconStatus, RefundStatus,
