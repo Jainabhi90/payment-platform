@@ -3739,6 +3739,7 @@ dependencies = [
  "hmac",
  "reqwest",
  "serde",
+ "serde_json",
  "sha2",
  "sqlx",
  "tokio",
