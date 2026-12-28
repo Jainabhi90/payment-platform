@@ -266,6 +266,12 @@ impl D04SandboxLedgerService {
         approval
             .validate()
             .map_err(|e| PortError::Validation(format!("d04 reversal approval rejected: {e:?}")))?;
+        let evidence_ref = approval.evidence_ref.trim();
+        if evidence_ref.len() > 256 {
+            return Err(PortError::Validation(
+                "d04 reversal evidence_ref exceeds 256 bytes".to_owned(),
+            ));
+        }
         if journal_id == approval.linked_journal_id {
             return Err(PortError::Validation(
                 "d04 reversal journal_id cannot equal linked_journal_id".to_owned(),
@@ -277,10 +283,10 @@ impl D04SandboxLedgerService {
         let event_uuid = Uuid::from_bytes(*source_event.event_id.as_uuid().as_bytes());
         let maker_uuid = Uuid::from_bytes(*approval.maker_id.as_bytes());
         let checker_uuid = Uuid::from_bytes(*approval.checker_id.as_bytes());
-        let evidence_ref = approval.evidence_ref.trim();
 
         let orig_row = sqlx::query(
-            "SELECT book_id, currency, reversal_of_journal_id
+            "SELECT book_id, currency, reversal_of_journal_id,
+                    (created_txid = pg_current_xact_id()) AS is_same_tx
              FROM app.ledger_journals
              WHERE tenant_id = $1 AND mode = 'test' AND id = $2",
         )
@@ -293,6 +299,12 @@ impl D04SandboxLedgerService {
             PortError::Validation("original journal not found in tenant/test scope".to_owned())
         })?;
 
+        let is_same_tx: bool = orig_row.get("is_same_tx");
+        if is_same_tx {
+            return Err(PortError::Validation(
+                "cannot reverse an uncommitted journal in its creation transaction".to_owned(),
+            ));
+        }
         let orig_rev: Option<Uuid> = orig_row.get("reversal_of_journal_id");
         if orig_rev.is_some() {
             return Err(PortError::Validation(
