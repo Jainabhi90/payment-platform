@@ -312,7 +312,8 @@ fn classify_row(
         return;
     }
 
-    // Canonical length-prefixed SHA-256 prevents delimiter ambiguity across field boundaries.
+    // Canonical length-prefixed SHA-256 computed lexically over trimmed field strings
+    // (no semantic instant normalization across equivalent RFC 3339 offsets).
     let mut hasher = Sha256::new();
     hash_len_prefixed(&mut hasher, ctx.tenant_id().to_string().as_bytes());
     hash_len_prefixed(&mut hasher, b"test");
@@ -347,14 +348,23 @@ fn hash_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
     hasher.update(bytes);
 }
 
-/// Validates strict calendrical RFC 3339 timestamps (`YYYY-MM-DDTHH:MM:SSZ` or
-/// `YYYY-MM-DDTHH:MM:SS[+-]HH:MM`).
+/// Validates the accepted second-resolution RFC 3339 subset:
+/// `YYYY-MM-DDTHH:MM:SSZ` or `YYYY-MM-DDTHH:MM:SS[+-]HH:MM` (uppercase `T`/`Z`,
+/// no fractional seconds, leap-year and calendrical bounds enforced).
+/// Rejects non-ASCII input before any byte-index slicing.
 fn is_valid_rfc3339_timestamp(s: &str) -> bool {
+    if !s.is_ascii() {
+        return false;
+    }
     let b = s.as_bytes();
     if b.len() != 20 && b.len() != 25 {
         return false;
     }
     if b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
+        return false;
+    }
+    let digit_indices = [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18];
+    if digit_indices.iter().any(|&i| !b[i].is_ascii_digit()) {
         return false;
     }
     let Ok(year) = s[0..4].parse::<u32>() else {
@@ -392,7 +402,13 @@ fn is_valid_rfc3339_timestamp(s: &str) -> bool {
     if b.len() == 20 {
         return b[19] == b'Z';
     }
-    if (b[19] != b'+' && b[19] != b'-') || b[22] != b':' {
+    if (b[19] != b'+' && b[19] != b'-')
+        || b[22] != b':'
+        || !b[20].is_ascii_digit()
+        || !b[21].is_ascii_digit()
+        || !b[23].is_ascii_digit()
+        || !b[24].is_ascii_digit()
+    {
         return false;
     }
     let Ok(off_h) = s[20..22].parse::<u32>() else {

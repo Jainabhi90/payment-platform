@@ -24,6 +24,7 @@ ref_live,live_untrusted_tag,credit,15000,INR,2026-12-28T00:00:00Z
 ref_zero,test,debit,0,INR,2026-12-28T00:00:00Z
 ref_bad_leap,test,credit,1000,INR,2026-02-29T00:00:00Z
 ref_bad_month,test,credit,1000,INR,2026-13-01T00:00:00Z
+ref_bad_utf8,test,credit,1000,INR,🎉🎉🎉🎉-12-28T00:00:00Z
 ref_2,test,settlement,25000,INR,2024-02-29T23:59:59+05:30
 ";
     let report = parse_bounded_statement_stream(
@@ -35,18 +36,19 @@ ref_2,test,settlement,25000,INR,2024-02-29T23:59:59+05:30
     )
     .expect("csv import");
 
-    assert_eq!(report.total_rows, 7);
+    assert_eq!(report.total_rows, 8);
     assert_eq!(report.accepted.len(), 2);
     assert_eq!(report.accepted[0].kind, StatementRowKind::Credit);
     assert_eq!(report.accepted[0].row_number, 1);
     assert_eq!(report.accepted[1].kind, StatementRowKind::Settlement);
-    assert_eq!(report.accepted[1].row_number, 7);
+    assert_eq!(report.accepted[1].row_number, 8);
     assert_eq!(report.duplicates.len(), 1);
-    assert_eq!(report.quarantined.len(), 4);
+    assert_eq!(report.quarantined.len(), 5);
     assert_eq!(report.quarantined[0].reason, "non_test_mode");
     assert_eq!(report.quarantined[1].reason, "non_positive_amount");
     assert_eq!(report.quarantined[2].reason, "invalid_occurred_at_rfc3339");
     assert_eq!(report.quarantined[3].reason, "invalid_occurred_at_rfc3339");
+    assert_eq!(report.quarantined[4].reason, "invalid_occurred_at_rfc3339");
 
     // Quarantine reasons must never echo untrusted statement content.
     for q in &report.quarantined {
@@ -92,15 +94,19 @@ a,test,credit,1000,INR,2026-12-28T00:00:00Z
 fn jsonl_statement_import_enforces_strict_schema_provenance_and_bounds() {
     let ctx = test_ctx();
     let limits = StatementImportLimits {
-        max_bytes: 512,
-        max_records: 3,
+        max_bytes: 1024,
+        max_records: 5,
     };
     let jsonl = concat!(
         r#"{"external_ref":"j1","mode":"test","kind":"credit","amount_minor":"1000","currency":"INR","occurred_at_rfc3339":"2026-12-28T00:00:00Z"}"#,
         "\n\n",
         r#"{"external_ref":"j_extra","mode":"test","kind":"credit","amount_minor":"1000","currency":"INR","occurred_at_rfc3339":"2026-12-28T00:00:00Z","extra":1}"#,
         "\n",
-        r#"{"external_ref":"j2","mode":"test","kind":"debit","amount_minor":"500","currency":"INR","occurred_at_rfc3339":"2026-12-28T00:02:00Z"}"#,
+        r#"{"external_ref":"j2","mode":"test","kind":"debit","amount_minor":"500","currency":"INR","occurred_at_rfc3339":"2024-02-29T00:02:00Z"}"#,
+        "\n",
+        r#"{"external_ref":"j_utf8","mode":"test","kind":"debit","amount_minor":"500","currency":"INR","occurred_at_rfc3339":"2026-12-28T00:00:00🚀"}"#,
+        "\n",
+        r#"{"external_ref":"j_apr31","mode":"test","kind":"debit","amount_minor":"500","currency":"INR","occurred_at_rfc3339":"2026-04-31T00:00:00Z"}"#,
         "\n"
     );
 
@@ -112,14 +118,18 @@ fn jsonl_statement_import_enforces_strict_schema_provenance_and_bounds() {
         jsonl.as_bytes(),
     )
     .expect("jsonl import");
-    assert_eq!(report.total_rows, 3);
+    assert_eq!(report.total_rows, 5);
     assert_eq!(report.accepted.len(), 2);
     // Physical line provenance preserves blank line #2.
     assert_eq!(report.accepted[0].row_number, 1);
-    assert_eq!(report.quarantined.len(), 1);
+    assert_eq!(report.quarantined.len(), 3);
     assert_eq!(report.quarantined[0].row_number, 3);
     assert_eq!(report.quarantined[0].reason, "json_parse_error");
     assert_eq!(report.accepted[1].row_number, 4);
+    assert_eq!(report.quarantined[1].row_number, 5);
+    assert_eq!(report.quarantined[1].reason, "invalid_occurred_at_rfc3339");
+    assert_eq!(report.quarantined[2].row_number, 6);
+    assert_eq!(report.quarantined[2].reason, "invalid_occurred_at_rfc3339");
 
     // Live context rejected fail-closed.
     let live_ctx = TenantContext::new(TenantId::from_bytes([0x21; 16]), EnvironmentMode::Live);

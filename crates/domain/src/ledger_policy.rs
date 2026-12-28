@@ -8,10 +8,25 @@ use crate::evidence::{EconomicEventIdentity, EconomicEventKind};
 use crate::id::{AccountId, JournalId, Uuid};
 use crate::money::Money;
 use crate::ports::{JournalDirection, JournalEntryInput, JournalLineInput, LedgerValidationError};
-use crate::tenant::TenantContext;
+use crate::tenant::{EnvironmentMode, TenantContext};
 
 /// Version identifier for the proposed D04 posting template set.
 pub const PROPOSED_D04_TEMPLATE_VERSION: u32 = 1;
+
+impl ProposedAccountRole {
+    pub const ALL: [Self; 10] = [
+        Self::ProviderReceivable,
+        Self::MerchantBankControl,
+        Self::CustomerCollectionClearing,
+        Self::ProcessingFeeExpense,
+        Self::FeeTaxClearing,
+        Self::RefundClearing,
+        Self::ExcessCreditLiability,
+        Self::DisputeReceivableExpense,
+        Self::SettlementVarianceSuspense,
+        Self::Rounding,
+    ];
+}
 
 /// Canonical proposed chart-of-accounts roles (`docs/money-model.md` §3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -79,6 +94,10 @@ impl ProposedBookAccounts {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProposedPolicyError {
+    TestModeRequired,
+    TemplateVersionMismatch,
+    FeeTaxExceedsGross,
+    NilActor,
     MakerCheckerSameActor,
     MissingLinkedJournal,
     MissingEvidenceRef,
@@ -103,6 +122,9 @@ pub struct MakerCheckerApproval {
 
 impl MakerCheckerApproval {
     pub fn validate(&self) -> Result<(), ProposedPolicyError> {
+        if self.maker_id.is_nil() || self.checker_id.is_nil() {
+            return Err(ProposedPolicyError::NilActor);
+        }
         if self.maker_id == self.checker_id {
             return Err(ProposedPolicyError::MakerCheckerSameActor);
         }
@@ -116,6 +138,19 @@ impl MakerCheckerApproval {
     }
 }
 
+fn ensure_sandbox_policy_scope(
+    tenant: TenantContext,
+    source_event: &EconomicEventIdentity,
+) -> Result<(), ProposedPolicyError> {
+    if tenant.mode() != EnvironmentMode::Test || source_event.mode != EnvironmentMode::Test {
+        return Err(ProposedPolicyError::TestModeRequired);
+    }
+    if source_event.template_version != PROPOSED_D04_TEMPLATE_VERSION {
+        return Err(ProposedPolicyError::TemplateVersionMismatch);
+    }
+    Ok(())
+}
+
 /// Builds a proposed balanced capture journal (gross collection + optional fee/tax split).
 pub fn build_proposed_capture_journal(
     journal_id: JournalId,
@@ -126,8 +161,15 @@ pub fn build_proposed_capture_journal(
     fee_amount: Option<Money>,
     tax_amount: Option<Money>,
 ) -> Result<JournalEntryInput, ProposedPolicyError> {
+    ensure_sandbox_policy_scope(tenant, &source_event)?;
     if source_event.kind != EconomicEventKind::PaymentCaptured {
         return Err(ProposedPolicyError::InvalidEventKind);
+    }
+    let deductions = fee_amount
+        .map_or(0_i128, |m| i128::from(m.amount_minor()))
+        .saturating_add(tax_amount.map_or(0_i128, |m| i128::from(m.amount_minor())));
+    if deductions > i128::from(gross_amount.amount_minor()) {
+        return Err(ProposedPolicyError::FeeTaxExceedsGross);
     }
     let mut lines = vec![
         JournalLineInput {
@@ -183,6 +225,7 @@ pub fn build_proposed_refund_journal(
     accounts: &ProposedBookAccounts,
     amount: Money,
 ) -> Result<JournalEntryInput, ProposedPolicyError> {
+    ensure_sandbox_policy_scope(tenant, &source_event)?;
     if source_event.kind != EconomicEventKind::RefundSucceeded {
         return Err(ProposedPolicyError::InvalidEventKind);
     }
@@ -215,6 +258,7 @@ pub fn build_proposed_excess_credit_journal(
     accounts: &ProposedBookAccounts,
     amount: Money,
 ) -> Result<JournalEntryInput, ProposedPolicyError> {
+    ensure_sandbox_policy_scope(tenant, &source_event)?;
     if source_event.kind != EconomicEventKind::PaymentExcessCredit {
         return Err(ProposedPolicyError::InvalidEventKind);
     }
@@ -247,6 +291,7 @@ pub fn build_proposed_settlement_journal(
     accounts: &ProposedBookAccounts,
     payout_amount: Money,
 ) -> Result<JournalEntryInput, ProposedPolicyError> {
+    ensure_sandbox_policy_scope(tenant, &source_event)?;
     if source_event.kind != EconomicEventKind::SettlementPaidOut {
         return Err(ProposedPolicyError::InvalidEventKind);
     }
@@ -279,6 +324,7 @@ pub fn build_proposed_reversal_journal(
     original_lines: &[JournalLineInput],
     approval: &MakerCheckerApproval,
 ) -> Result<JournalEntryInput, ProposedPolicyError> {
+    ensure_sandbox_policy_scope(tenant, &source_event)?;
     approval.validate()?;
     if source_event.kind != EconomicEventKind::AdjustmentPosted {
         return Err(ProposedPolicyError::InvalidEventKind);
@@ -447,5 +493,107 @@ mod tests {
         .expect("valid reversal");
         assert_eq!(rev.lines[0].direction, JournalDirection::Credit);
         assert_eq!(rev.lines[1].direction, JournalDirection::Debit);
+    }
+
+    #[test]
+    fn d04_templates_fail_closed_for_live_mode_bad_version_nil_actor_and_excess_fee() {
+        let accts = sample_accounts();
+        let tenant_id = TenantId::from_bytes([0x11; 16]);
+        let live_ctx = TenantContext::new(tenant_id, EnvironmentMode::Live);
+        let test_ctx = TenantContext::new(tenant_id, EnvironmentMode::Test);
+        let amt = Money::new(10_000, Currency::Inr).expect("amt");
+        let jid = JournalId::from_bytes([0x61; 16]);
+
+        let live_ev = |kind: EconomicEventKind| EconomicEventIdentity {
+            event_id: EconomicEventId::from_bytes([0x62; 16]),
+            tenant_id,
+            mode: EnvironmentMode::Live,
+            kind,
+            template_version: PROPOSED_D04_TEMPLATE_VERSION,
+        };
+        assert_eq!(
+            build_proposed_capture_journal(
+                jid,
+                live_ctx,
+                live_ev(EconomicEventKind::PaymentCaptured),
+                &accts,
+                amt,
+                None,
+                None,
+            ),
+            Err(ProposedPolicyError::TestModeRequired)
+        );
+        assert_eq!(
+            build_proposed_refund_journal(
+                jid,
+                live_ctx,
+                live_ev(EconomicEventKind::RefundSucceeded),
+                &accts,
+                amt,
+            ),
+            Err(ProposedPolicyError::TestModeRequired)
+        );
+        assert_eq!(
+            build_proposed_excess_credit_journal(
+                jid,
+                live_ctx,
+                live_ev(EconomicEventKind::PaymentExcessCredit),
+                &accts,
+                amt,
+            ),
+            Err(ProposedPolicyError::TestModeRequired)
+        );
+        assert_eq!(
+            build_proposed_settlement_journal(
+                jid,
+                live_ctx,
+                live_ev(EconomicEventKind::SettlementPaidOut),
+                &accts,
+                amt,
+            ),
+            Err(ProposedPolicyError::TestModeRequired)
+        );
+
+        let mut bad_ver = live_ev(EconomicEventKind::PaymentCaptured);
+        bad_ver.mode = EnvironmentMode::Test;
+        bad_ver.template_version = 99;
+        assert_eq!(
+            build_proposed_capture_journal(jid, test_ctx, bad_ver, &accts, amt, None, None),
+            Err(ProposedPolicyError::TemplateVersionMismatch)
+        );
+
+        let (_, cap_ev) = event(EconomicEventKind::PaymentCaptured, 0x63);
+        assert_eq!(
+            build_proposed_capture_journal(
+                jid,
+                test_ctx,
+                cap_ev,
+                &accts,
+                amt,
+                Some(Money::new(9_000, Currency::Inr).expect("fee")),
+                Some(Money::new(2_000, Currency::Inr).expect("tax")),
+            ),
+            Err(ProposedPolicyError::FeeTaxExceedsGross)
+        );
+
+        let (_, adj_ev) = event(EconomicEventKind::AdjustmentPosted, 0x64);
+        let cap = build_proposed_capture_journal(jid, test_ctx, cap_ev, &accts, amt, None, None)
+            .expect("cap");
+        let nil_maker = MakerCheckerApproval {
+            maker_id: Uuid::from_bytes([0; 16]),
+            checker_id: Uuid::from_bytes([0xbb; 16]),
+            linked_journal_id: jid,
+            evidence_ref: "ev-nil".to_owned(),
+        };
+        assert_eq!(
+            build_proposed_reversal_journal(
+                JournalId::from_bytes([0x65; 16]),
+                test_ctx,
+                adj_ev,
+                &cap.lines,
+                &nil_maker,
+            ),
+            Err(ProposedPolicyError::NilActor)
+        );
     }
 }
