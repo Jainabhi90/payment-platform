@@ -70,6 +70,10 @@ pub enum WebhookDispatchOutcome {
         outbox_id: sqlx::types::Uuid,
         status_code: Option<u16>,
     },
+    DeadLettered {
+        outbox_id: sqlx::types::Uuid,
+        status_code: Option<u16>,
+    },
 }
 
 #[derive(Clone)]
@@ -92,9 +96,9 @@ impl WebhookDispatcher {
                 "webhook worker_id and key_id must not be blank".to_owned(),
             ));
         }
-        if config.max_attempts < 1 {
+        if config.max_attempts < 1 || config.max_attempts > 20 {
             return Err(DbError::InvalidState(
-                "webhook max_attempts must be >= 1".to_owned(),
+                "webhook max_attempts must be between 1 and 20".to_owned(),
             ));
         }
         if config.request_timeout < Duration::from_millis(100)
@@ -200,10 +204,17 @@ impl WebhookDispatcher {
                     .await?;
                 tx.commit().await?;
                 if updated {
-                    Ok(WebhookDispatchOutcome::RetryScheduled {
-                        outbox_id: event.id,
-                        status_code,
-                    })
+                    if event.attempt_count >= self.config.max_attempts {
+                        Ok(WebhookDispatchOutcome::DeadLettered {
+                            outbox_id: event.id,
+                            status_code,
+                        })
+                    } else {
+                        Ok(WebhookDispatchOutcome::RetryScheduled {
+                            outbox_id: event.id,
+                            status_code,
+                        })
+                    }
                 } else {
                     Err(DbError::StaleLease)
                 }

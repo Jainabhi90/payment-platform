@@ -125,6 +125,8 @@ async fn webhook_dispatcher_delivers_signed_outbox_and_enforces_tenant_mode_scop
     let secret = [0x33_u8; 32];
     let status_mode = Arc::new(AtomicU16::new(200));
     let srv_status = Arc::clone(&status_mode);
+    let last_event_id = Arc::new(std::sync::Mutex::new(String::new()));
+    let srv_ev_id = Arc::clone(&last_event_id);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
@@ -152,6 +154,13 @@ async fn webhook_dispatcher_delivers_signed_outbox_and_enforces_tenant_mode_scop
                 .and_then(|l| l.split_once(':'))
                 .map(|(_, v)| v.trim().to_owned())
                 .unwrap_or_default();
+            let ev_id = req
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("x-webhook-event-id:"))
+                .and_then(|l| l.split_once(':'))
+                .map(|(_, v)| v.trim().to_owned())
+                .unwrap_or_default();
+            *srv_ev_id.lock().expect("lock") = ev_id;
             assert!(verify_webhook_signature(&secret, &ts, body, &sig));
 
             let code = srv_status.load(Ordering::SeqCst);
@@ -218,7 +227,10 @@ async fn webhook_dispatcher_delivers_signed_outbox_and_enforces_tenant_mode_scop
         .dispatch_next(&pool, &ctx)
         .await
         .expect("dispatch 1");
-    assert!(matches!(out_ok, WebhookDispatchOutcome::Dispatched { .. }));
+    let WebhookDispatchOutcome::Dispatched { outbox_id } = out_ok else {
+        panic!("expected Dispatched, got {out_ok:?}");
+    };
+    assert_eq!(*last_event_id.lock().expect("lock"), outbox_id.to_string());
 
     // Second event against 500 target with max_attempts = 1 -> DEAD_LETTER.
     status_mode.store(500, Ordering::SeqCst);
@@ -253,7 +265,7 @@ async fn webhook_dispatcher_delivers_signed_outbox_and_enforces_tenant_mode_scop
         .expect("dispatch 2");
     assert!(matches!(
         out_fail,
-        WebhookDispatchOutcome::RetryScheduled {
+        WebhookDispatchOutcome::DeadLettered {
             status_code: Some(500),
             ..
         }
