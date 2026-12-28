@@ -3734,6 +3734,7 @@ name = "worker"
 version = "0.1.0"
 dependencies = [
  "contracts",
+ "csv",
  "database",
  "domain",
  "hmac",
