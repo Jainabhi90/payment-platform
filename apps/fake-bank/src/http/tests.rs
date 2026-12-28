@@ -412,8 +412,8 @@ async fn postgres_http_acceptance_and_fail_closed_guard() {
     assert_eq!(evidence["currency"], "INR");
     assert_eq!(evidence["operation_id"], json!(operation));
 
-    // 5. Over-balance transfer (61 > remaining 60) returns confirmed 422 insufficient_funds
-    //    with definitive_no_credit: true and leaves inquiry unknown (no credit created).
+    // 5. Over-balance transfer (61 > remaining 60) returns 422 insufficient_funds
+    //    with is_final: false and leaves inquiry unknown (no credit created).
     let op_over = Uuid::from_u128(101);
     let over_transfer = json!({
         "scope": cfg.scope,
