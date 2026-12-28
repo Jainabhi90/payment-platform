@@ -23,6 +23,8 @@ pub mod orchestration;
 pub use orchestration::*;
 pub mod outbox;
 pub use outbox::*;
+pub mod payment_links;
+pub use payment_links::*;
 pub mod refunds;
 pub use refunds::*;
 
