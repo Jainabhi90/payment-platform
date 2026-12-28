@@ -1,7 +1,7 @@
 //! Focused unit & PostgreSQL tests for sandbox `WebhookDispatcher` (`WHK-02` – `WHK-03`).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use contracts::EventType;
@@ -125,8 +125,14 @@ async fn webhook_dispatcher_delivers_signed_outbox_and_enforces_tenant_mode_scop
     let secret = [0x33_u8; 32];
     let status_mode = Arc::new(AtomicU16::new(200));
     let srv_status = Arc::clone(&status_mode);
-    let last_event_id = Arc::new(std::sync::Mutex::new(String::new()));
-    let srv_ev_id = Arc::clone(&last_event_id);
+    let last_outbox_id = Arc::new(std::sync::Mutex::new(String::new()));
+    let srv_outbox_id = Arc::clone(&last_outbox_id);
+    let last_body = Arc::new(std::sync::Mutex::new(String::new()));
+    let srv_body = Arc::clone(&last_body);
+    let saw_event_id_header = Arc::new(AtomicBool::new(false));
+    let srv_saw_ev_hdr = Arc::clone(&saw_event_id_header);
+    let request_count = Arc::new(AtomicUsize::new(0));
+    let srv_req_count = Arc::clone(&request_count);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
@@ -154,13 +160,21 @@ async fn webhook_dispatcher_delivers_signed_outbox_and_enforces_tenant_mode_scop
                 .and_then(|l| l.split_once(':'))
                 .map(|(_, v)| v.trim().to_owned())
                 .unwrap_or_default();
-            let ev_id = req
+            let outbox_hdr = req
                 .lines()
-                .find(|l| l.to_ascii_lowercase().starts_with("x-webhook-event-id:"))
+                .find(|l| l.to_ascii_lowercase().starts_with("x-webhook-outbox-id:"))
                 .and_then(|l| l.split_once(':'))
                 .map(|(_, v)| v.trim().to_owned())
                 .unwrap_or_default();
-            *srv_ev_id.lock().expect("lock") = ev_id;
+            if req
+                .lines()
+                .any(|l| l.to_ascii_lowercase().starts_with("x-webhook-event-id:"))
+            {
+                srv_saw_ev_hdr.store(true, Ordering::SeqCst);
+            }
+            *srv_outbox_id.lock().expect("lock") = outbox_hdr;
+            *srv_body.lock().expect("lock") = String::from_utf8_lossy(body).into_owned();
+            srv_req_count.fetch_add(1, Ordering::SeqCst);
             assert!(verify_webhook_signature(&secret, &ts, body, &sig));
 
             let code = srv_status.load(Ordering::SeqCst);
@@ -230,7 +244,13 @@ async fn webhook_dispatcher_delivers_signed_outbox_and_enforces_tenant_mode_scop
     let WebhookDispatchOutcome::Dispatched { outbox_id } = out_ok else {
         panic!("expected Dispatched, got {out_ok:?}");
     };
-    assert_eq!(*last_event_id.lock().expect("lock"), outbox_id.to_string());
+    assert!(!saw_event_id_header.load(Ordering::SeqCst));
+    assert_eq!(*last_outbox_id.lock().expect("lock"), outbox_id.to_string());
+    assert_eq!(
+        *last_body.lock().expect("lock"),
+        "{\"id\":\"evt_1\",\"type\":\"payment.paid\"}"
+    );
+    assert_eq!(request_count.load(Ordering::SeqCst), 1);
 
     // Second event against 500 target with max_attempts = 1 -> DEAD_LETTER.
     status_mode.store(500, Ordering::SeqCst);
@@ -288,6 +308,163 @@ async fn webhook_dispatcher_delivers_signed_outbox_and_enforces_tenant_mode_scop
             .expect("dlq status");
     assert_eq!(dlq_status, "DEAD_LETTER");
     tx_chk.rollback().await.expect("rb chk");
+
+    // Expired final-attempt lease (attempt_count = max_attempts = 1, LEASED & expired):
+    // reclaiming increments attempt_count to 2 (> max_attempts), so dispatcher must fence to
+    // DEAD_LETTER before making any HTTP request.
+    let reqs_before_expired = request_count.load(Ordering::SeqCst);
+    {
+        let mut tx = pool.begin().await.expect("tx seed 3");
+        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+            .bind(ctx.tenant_id().to_string())
+            .execute(&mut *tx)
+            .await
+            .expect("set tenant");
+        sqlx::query("SELECT set_config('app.mode', 'test', true)")
+            .execute(&mut *tx)
+            .await
+            .expect("set mode");
+        outbox
+            .enqueue_event(
+                &mut tx,
+                &ctx,
+                EventType::PaymentFailed,
+                "pi_whk_3",
+                1,
+                "{\"id\":\"evt_3\",\"type\":\"payment.failed\"}",
+            )
+            .await
+            .expect("enqueue 3");
+        sqlx::query(
+            "UPDATE app.outbox_events
+             SET status = 'LEASED',
+                 leased_by = 'crashed-worker',
+                 lease_token = 1,
+                 lease_expires_at = now() - interval '5 seconds',
+                 attempt_count = 1
+             WHERE aggregate_id = 'pi_whk_3'",
+        )
+        .execute(&mut *tx)
+        .await
+        .expect("simulate expired final lease");
+        tx.commit().await.expect("commit seed 3");
+    }
+
+    let out_expired = dispatcher
+        .dispatch_next(&pool, &ctx)
+        .await
+        .expect("dispatch 3");
+    assert!(matches!(
+        out_expired,
+        WebhookDispatchOutcome::DeadLettered {
+            status_code: None,
+            ..
+        }
+    ));
+    assert_eq!(request_count.load(Ordering::SeqCst), reqs_before_expired);
+
+    let mut tx_chk3 = pool.begin().await.expect("tx chk 3");
+    sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+        .bind(ctx.tenant_id().to_string())
+        .execute(&mut *tx_chk3)
+        .await
+        .expect("set tenant");
+    sqlx::query("SELECT set_config('app.mode', 'test', true)")
+        .execute(&mut *tx_chk3)
+        .await
+        .expect("set mode");
+    let dlq_status3: String =
+        sqlx::query_scalar("SELECT status FROM app.outbox_events WHERE aggregate_id = 'pi_whk_3'")
+            .fetch_one(&mut *tx_chk3)
+            .await
+            .expect("dlq status 3");
+    assert_eq!(dlq_status3, "DEAD_LETTER");
+    tx_chk3.rollback().await.expect("rb chk 3");
+
+    // Ordinary below-cap retry (max_attempts = 2): 500 -> RetryScheduled (PENDING), then 200 -> Dispatched.
+    let retry_dispatcher = WebhookDispatcher::new(WebhookTargetConfig {
+        tenant_id: ctx.tenant_id(),
+        mode: EnvironmentMode::Test,
+        worker_id: "whk-worker-retry".to_owned(),
+        target_url: format!("http://127.0.0.1:{}/hook", addr.port()),
+        key_id: "wh_test_key_v1".to_owned(),
+        signing_secret: secret,
+        lease_seconds: 30.0,
+        max_attempts: 2,
+        request_timeout: Duration::from_secs(2),
+    })
+    .expect("retry dispatcher");
+
+    status_mode.store(500, Ordering::SeqCst);
+    {
+        let mut tx = pool.begin().await.expect("tx seed 4");
+        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+            .bind(ctx.tenant_id().to_string())
+            .execute(&mut *tx)
+            .await
+            .expect("set tenant");
+        sqlx::query("SELECT set_config('app.mode', 'test', true)")
+            .execute(&mut *tx)
+            .await
+            .expect("set mode");
+        outbox
+            .enqueue_event(
+                &mut tx,
+                &ctx,
+                EventType::PaymentPaid,
+                "pi_whk_4",
+                1,
+                "{\"id\":\"evt_4\",\"type\":\"payment.paid\"}",
+            )
+            .await
+            .expect("enqueue 4");
+        tx.commit().await.expect("commit seed 4");
+    }
+
+    let out_retry = retry_dispatcher
+        .dispatch_next(&pool, &ctx)
+        .await
+        .expect("dispatch 4 retry");
+    assert!(matches!(
+        out_retry,
+        WebhookDispatchOutcome::RetryScheduled {
+            status_code: Some(500),
+            ..
+        }
+    ));
+
+    // Make retry immediately eligible and return 200 on second attempt.
+    status_mode.store(200, Ordering::SeqCst);
+    {
+        let mut tx = pool.begin().await.expect("tx bump 4");
+        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+            .bind(ctx.tenant_id().to_string())
+            .execute(&mut *tx)
+            .await
+            .expect("set tenant");
+        sqlx::query("SELECT set_config('app.mode', 'test', true)")
+            .execute(&mut *tx)
+            .await
+            .expect("set mode");
+        sqlx::query(
+            "UPDATE app.outbox_events
+             SET next_attempt_at = now() - interval '1 second'
+             WHERE aggregate_id = 'pi_whk_4'",
+        )
+        .execute(&mut *tx)
+        .await
+        .expect("make pi_whk_4 eligible");
+        tx.commit().await.expect("commit bump 4");
+    }
+
+    let out_retry_ok = retry_dispatcher
+        .dispatch_next(&pool, &ctx)
+        .await
+        .expect("dispatch 4 ok");
+    assert!(matches!(
+        out_retry_ok,
+        WebhookDispatchOutcome::Dispatched { .. }
+    ));
 
     server.abort();
 }

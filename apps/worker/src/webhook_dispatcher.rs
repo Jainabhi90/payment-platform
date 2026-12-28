@@ -4,6 +4,9 @@
 //! Strictly restricted to `EnvironmentMode::Test`, a single configured `tenant_id`, and
 //! numeric loopback URLs (`127.0.0.1` / `[::1]`) with redirects and proxies disabled.
 //! Live SSRF DNS-after-resolution, key rotation, manual replay, and jitter remain deferred.
+//!
+//! `x-webhook-outbox-id` carries the database outbox row UUID (`outbox_events.id`);
+//! the canonical event `id` remains inside the signed JSON `payload_json` body.
 
 use std::fmt;
 use std::net::IpAddr;
@@ -22,7 +25,7 @@ type HmacSha256 = Hmac<Sha256>;
 const HEADER_WEBHOOK_TIMESTAMP: &str = "x-webhook-timestamp";
 const HEADER_WEBHOOK_SIGNATURE: &str = "x-webhook-signature";
 const HEADER_WEBHOOK_KEY_ID: &str = "x-webhook-key-id";
-const HEADER_WEBHOOK_EVENT_ID: &str = "x-webhook-event-id";
+const HEADER_WEBHOOK_OUTBOX_ID: &str = "x-webhook-outbox-id";
 const HEADER_WEBHOOK_EVENT_TYPE: &str = "x-webhook-event-type";
 const MAX_TIMEOUT_MS: u64 = 30_000;
 const MIN_LEASE_MARGIN_SECS: f64 = 5.0;
@@ -163,6 +166,34 @@ impl WebhookDispatcher {
             return Ok(WebhookDispatchOutcome::Empty);
         };
 
+        // Reclaimed expired leases increment attempt_count; fence to DEAD_LETTER before any HTTP send
+        // so crashes on the final attempt cannot send beyond max_attempts.
+        if event.attempt_count > self.config.max_attempts {
+            let mut tx = begin_scoped_tx_static(pool, ctx).await?;
+            let updated = self
+                .outbox
+                .reschedule_retry_in_tx(
+                    &mut tx,
+                    ctx,
+                    event.id,
+                    event.lease_token,
+                    &self.config.worker_id,
+                    0.0,
+                    self.config.max_attempts,
+                    "lease reclaimed after max_attempts exhausted",
+                )
+                .await?;
+            tx.commit().await?;
+            return if updated {
+                Ok(WebhookDispatchOutcome::DeadLettered {
+                    outbox_id: event.id,
+                    status_code: None,
+                })
+            } else {
+                Err(DbError::StaleLease)
+            };
+        }
+
         let delivery = self.deliver_signed(&event).await;
         match delivery {
             Ok(()) => {
@@ -245,7 +276,7 @@ impl WebhookDispatcher {
             .header(HEADER_WEBHOOK_TIMESTAMP, &ts)
             .header(HEADER_WEBHOOK_SIGNATURE, &sig)
             .header(HEADER_WEBHOOK_KEY_ID, &self.config.key_id)
-            .header(HEADER_WEBHOOK_EVENT_ID, event.id.to_string())
+            .header(HEADER_WEBHOOK_OUTBOX_ID, event.id.to_string())
             .header(HEADER_WEBHOOK_EVENT_TYPE, &event.event_type)
             .body(event.payload_json.clone())
             .send()
