@@ -29,6 +29,8 @@ pub mod refund;
 pub use refund::*;
 pub mod statement_import;
 pub use statement_import::*;
+pub mod statement_import_store;
+pub use statement_import_store::*;
 pub mod webhook_dispatcher;
 pub use webhook_dispatcher::*;
 

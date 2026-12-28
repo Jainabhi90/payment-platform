@@ -29,7 +29,7 @@ pub enum StatementRowKind {
 }
 
 impl StatementRowKind {
-    fn parse(raw: &str) -> Option<Self> {
+    pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim() {
             "credit" => Some(Self::Credit),
             "debit" => Some(Self::Debit),
@@ -314,15 +314,7 @@ fn classify_row(
 
     // Canonical length-prefixed SHA-256 computed lexically over trimmed field strings
     // (no semantic instant normalization across equivalent RFC 3339 offsets).
-    let mut hasher = Sha256::new();
-    hash_len_prefixed(&mut hasher, ctx.tenant_id().to_string().as_bytes());
-    hash_len_prefixed(&mut hasher, b"test");
-    hash_len_prefixed(&mut hasher, ext_ref.as_bytes());
-    hash_len_prefixed(&mut hasher, kind.as_str().as_bytes());
-    hash_len_prefixed(&mut hasher, amount.to_digit_string().as_bytes());
-    hash_len_prefixed(&mut hasher, b"INR");
-    hash_len_prefixed(&mut hasher, occurred.as_bytes());
-    let row_sha256: [u8; 32] = hasher.finalize().into();
+    let row_sha256 = compute_row_sha256(ctx, ext_ref, kind, amount, occurred);
 
     if seen_hashes.contains(&row_sha256) || !batch_hashes.insert(row_sha256) {
         report.duplicates.push(DuplicateStatementRow {
@@ -343,7 +335,27 @@ fn classify_row(
     });
 }
 
-fn hash_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
+/// Computes the canonical length-prefixed SHA-256 over a validated statement row
+/// in `Test` mode (lexically over trimmed field strings).
+pub fn compute_row_sha256(
+    ctx: &TenantContext,
+    external_ref: &str,
+    kind: StatementRowKind,
+    amount: Money,
+    occurred_at_rfc3339: &str,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hash_len_prefixed(&mut hasher, ctx.tenant_id().to_string().as_bytes());
+    hash_len_prefixed(&mut hasher, b"test");
+    hash_len_prefixed(&mut hasher, external_ref.as_bytes());
+    hash_len_prefixed(&mut hasher, kind.as_str().as_bytes());
+    hash_len_prefixed(&mut hasher, amount.to_digit_string().as_bytes());
+    hash_len_prefixed(&mut hasher, amount.currency().to_string().as_bytes());
+    hash_len_prefixed(&mut hasher, occurred_at_rfc3339.as_bytes());
+    hasher.finalize().into()
+}
+
+pub(crate) fn hash_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
     hasher.update((bytes.len() as u64).to_le_bytes());
     hasher.update(bytes);
 }
@@ -352,7 +364,7 @@ fn hash_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
 /// `YYYY-MM-DDTHH:MM:SSZ` or `YYYY-MM-DDTHH:MM:SS[+-]HH:MM` (uppercase `T`/`Z`,
 /// no fractional seconds, leap-year and calendrical bounds enforced).
 /// Rejects non-ASCII input before any byte-index slicing.
-fn is_valid_rfc3339_timestamp(s: &str) -> bool {
+pub fn is_valid_rfc3339_timestamp(s: &str) -> bool {
     if !s.is_ascii() {
         return false;
     }
