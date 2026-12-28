@@ -27,6 +27,8 @@ pub mod fake_bank_adapter;
 pub use fake_bank_adapter::*;
 pub mod refund;
 pub use refund::*;
+pub mod statement_import;
+pub use statement_import::*;
 pub mod webhook_dispatcher;
 pub use webhook_dispatcher::*;
 
