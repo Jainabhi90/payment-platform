@@ -25,6 +25,8 @@ use sqlx::{Postgres, Transaction, types::Uuid};
 
 pub mod refund;
 pub use refund::*;
+pub mod webhook_dispatcher;
+pub use webhook_dispatcher::*;
 
 /// Trusted transport that fetches raw signed inquiry bytes from the provider.
 /// Verification and claim decoding happen exclusively inside `verify_inquiry`.
