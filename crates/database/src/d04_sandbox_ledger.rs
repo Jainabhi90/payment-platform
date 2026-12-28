@@ -1,23 +1,23 @@
-//! Synthetic `Test`-mode D04 ledger template foundation adapter (`LED-01`..`LED-05`).
+//! Synthetic `Test`-mode D04 ledger template foundation adapter (`LED-01`..`LED-04`).
 //!
 //! **Scope Notice:** This adapter is a synthetic/template persistence foundation only.
-//! It does NOT authenticate raw provider evidence or confer operational payment finality
-//! (authoritative evidence verification remains in `domain::payment::evidence::verify_inquiry`).
-//! Reversals read the exact persisted `app.ledger_journals` and `app.ledger_lines` rows
-//! for `approval.linked_journal_id` inside the caller's `Test`-mode transaction.
+//! Caller-supplied synthetic `NormalizedEvidence` and `source_event` do NOT provide
+//! durable provider-evidence authentication or cross-event economic deduplication
+//! (authoritative evidence verification belongs to `domain::payment::evidence::verify_inquiry`).
+//! Reversal persistence (`post_sandbox_reversal_in_tx`) is deferred until `app.ledger_journals`
+//! has a unique `linked_journal_id` constraint preventing repeated reversals across distinct
+//! `event_id`s; `domain::ledger_policy::build_proposed_reversal_journal` remains as pure contract.
 
 use std::collections::BTreeMap;
-use std::str::FromStr;
 
 use domain::ledger_policy::{
-    MakerCheckerApproval, PROPOSED_D04_TEMPLATE_VERSION, ProposedAccountRole, ProposedBookAccounts,
-    build_proposed_capture_journal, build_proposed_refund_journal, build_proposed_reversal_journal,
+    PROPOSED_D04_TEMPLATE_VERSION, ProposedAccountRole, ProposedBookAccounts,
+    build_proposed_capture_journal, build_proposed_refund_journal,
     build_proposed_settlement_journal,
 };
 use domain::{
-    AccountId, Currency, EconomicEventId, EconomicEventIdentity, EconomicEventKind,
-    EnvironmentMode, JournalDirection, JournalId, JournalLineInput, Money, NormalizedEvidence,
-    NormalizedOutcome, PortError, TenantContext,
+    AccountId, Currency, EconomicEventIdentity, EconomicEventKind, EnvironmentMode, JournalId,
+    Money, NormalizedEvidence, NormalizedOutcome, PortError, TenantContext,
 };
 use sqlx::types::Uuid;
 use sqlx::{Postgres, Row, Transaction};
@@ -238,109 +238,6 @@ impl D04SandboxLedgerService {
             evidence.amount,
         )
         .map_err(|e| PortError::Validation(format!("d04 settlement policy rejected: {e:?}")))?;
-        self.ledger.post_journal_in_tx(tx, entry).await
-    }
-
-    /// Posts a maker-checker-approved reversal journal by reading the exact persisted
-    /// `app.ledger_journals` and `app.ledger_lines` for `approval.linked_journal_id` inside
-    /// the caller's `Test`-mode transaction.
-    pub async fn post_sandbox_reversal_in_tx(
-        &self,
-        tx: &mut Transaction<'static, Postgres>,
-        ctx: &TenantContext,
-        approval: &MakerCheckerApproval,
-        journal_id: JournalId,
-        event_id: EconomicEventId,
-    ) -> Result<JournalId, PortError> {
-        ensure_test_ctx(ctx)?;
-        approval
-            .validate()
-            .map_err(|e| PortError::Validation(format!("d04 reversal approval rejected: {e:?}")))?;
-
-        let tenant_uuid = Uuid::from_bytes(*ctx.tenant_id().as_uuid().as_bytes());
-        let linked_uuid = Uuid::from_bytes(*approval.linked_journal_id.as_uuid().as_bytes());
-
-        let journal_row = sqlx::query(
-            "SELECT id, currency FROM app.ledger_journals
-             WHERE id = $1 AND tenant_id = $2 AND mode = 'test'",
-        )
-        .bind(linked_uuid)
-        .bind(tenant_uuid)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(|e| PortError::Internal(e.to_string()))?
-        .ok_or_else(|| {
-            PortError::Validation(
-                "linked_journal_id does not exist in tenant/test scope".to_owned(),
-            )
-        })?;
-
-        let journal_currency_str: String = journal_row.get("currency");
-        let journal_currency = Currency::from_str(&journal_currency_str)
-            .map_err(|e| PortError::Validation(format!("invalid persisted currency: {e}")))?;
-
-        let line_rows = sqlx::query(
-            "SELECT account_id, direction, amount_minor, currency
-             FROM app.ledger_lines
-             WHERE journal_id = $1 AND tenant_id = $2 AND mode = 'test'
-             ORDER BY id ASC",
-        )
-        .bind(linked_uuid)
-        .bind(tenant_uuid)
-        .fetch_all(&mut **tx)
-        .await
-        .map_err(|e| PortError::Internal(e.to_string()))?;
-
-        if line_rows.is_empty() {
-            return Err(PortError::Validation(
-                "linked journal has no persisted lines".to_owned(),
-            ));
-        }
-
-        let mut original_lines = Vec::with_capacity(line_rows.len());
-        for row in line_rows {
-            let acct_uuid: Uuid = row.get("account_id");
-            let dir_str: String = row.get("direction");
-            let amount_minor: i64 = row.get("amount_minor");
-            let line_curr_str: String = row.get("currency");
-            if line_curr_str != journal_currency_str {
-                return Err(PortError::Validation(
-                    "persisted journal line currency mismatch".to_owned(),
-                ));
-            }
-            let direction = match dir_str.as_str() {
-                "DEBIT" => JournalDirection::Debit,
-                "CREDIT" => JournalDirection::Credit,
-                other => {
-                    return Err(PortError::Validation(format!(
-                        "unknown persisted direction '{other}'"
-                    )));
-                }
-            };
-            let amount = Money::new(amount_minor, journal_currency)
-                .map_err(|e| PortError::Validation(format!("invalid persisted amount: {e}")))?;
-            original_lines.push(JournalLineInput {
-                account_id: AccountId::from_bytes(*acct_uuid.as_bytes()),
-                direction,
-                amount,
-            });
-        }
-
-        let source_event = EconomicEventIdentity {
-            event_id,
-            tenant_id: ctx.tenant_id(),
-            mode: EnvironmentMode::Test,
-            kind: EconomicEventKind::AdjustmentPosted,
-            template_version: PROPOSED_D04_TEMPLATE_VERSION,
-        };
-        let entry = build_proposed_reversal_journal(
-            journal_id,
-            *ctx,
-            source_event,
-            &original_lines,
-            approval,
-        )
-        .map_err(|e| PortError::Validation(format!("d04 reversal policy rejected: {e:?}")))?;
         self.ledger.post_journal_in_tx(tx, entry).await
     }
 }
