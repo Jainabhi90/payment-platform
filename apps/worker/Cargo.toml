@@ -8,7 +8,10 @@ publish.workspace = true
 [dependencies]
 database.workspace = true
 domain.workspace = true
+hmac = "=0.13.0"
+reqwest.workspace = true
 serde.workspace = true
+sha2 = { version = "=0.11.3", default-features = false }
 sqlx.workspace = true
 tokio.workspace = true
 tracing.workspace = true
