@@ -1155,12 +1155,17 @@ async fn concurrent_ledger_idempotency_same_key_and_conflict_acceptance() {
             }
         }
     );
-    match (ca, cb) {
-        (Ok(jid), Err(PortError::Conflict(_))) | (Err(PortError::Conflict(_)), Ok(jid)) => {
+    let conf_winner_amount = match (ca, cb) {
+        (Ok(jid), Err(PortError::Conflict(_))) => {
             assert_eq!(jid, conf_jid);
+            5_000_i64
+        }
+        (Err(PortError::Conflict(_)), Ok(jid)) => {
+            assert_eq!(jid, conf_jid);
+            6_000_i64
         }
         other => panic!("expected 1 Ok and 1 Conflict, got {other:?}"),
-    }
+    };
 
     // 3. Same journal_id + distinct event_id -> Conflict, tx remains usable, no journal under losing event.
     {
@@ -1325,6 +1330,32 @@ async fn concurrent_ledger_idempotency_same_key_and_conflict_acceptance() {
                 Uuid::from_bytes(*accounts.provider_receivable.as_uuid().as_bytes()),
                 "DEBIT".to_owned(),
                 5_000
+            ),
+        ]
+    );
+
+    let conf_lines: Vec<(Uuid, String, i64)> = sqlx::query_as(
+        "SELECT account_id, direction, amount_minor
+         FROM app.ledger_lines
+         WHERE journal_id = $1
+         ORDER BY direction, account_id",
+    )
+    .bind(load_lines(conf_jid).await)
+    .fetch_all(&mut *tx_chk)
+    .await
+    .expect("conf_lines");
+    assert_eq!(
+        conf_lines,
+        vec![
+            (
+                Uuid::from_bytes(*accounts.customer_collection_clearing.as_uuid().as_bytes()),
+                "CREDIT".to_owned(),
+                conf_winner_amount
+            ),
+            (
+                Uuid::from_bytes(*accounts.provider_receivable.as_uuid().as_bytes()),
+                "DEBIT".to_owned(),
+                conf_winner_amount
             ),
         ]
     );
