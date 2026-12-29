@@ -388,7 +388,7 @@ impl D04SandboxLedgerService {
                 canonical_fingerprint, reversal_of_journal_id, reversal_maker_id,
                 reversal_checker_id, reversal_evidence_ref)
              VALUES ($1, $2, 'test', $3, $4, $5, 'adjustment_posted', $6, $7, $8, $9, $10, $11)
-             ON CONFLICT (tenant_id, mode, event_id, event_kind, template_version) DO NOTHING
+             ON CONFLICT DO NOTHING
              RETURNING id",
         )
         .bind(Uuid::from_bytes(*entry.journal_id.as_uuid().as_bytes()))
@@ -443,9 +443,14 @@ impl D04SandboxLedgerService {
         .bind(tenant_uuid)
         .bind(event_uuid)
         .bind(i32::try_from(PROPOSED_D04_TEMPLATE_VERSION).expect("template version fits i32"))
-        .fetch_one(&mut **tx)
+        .fetch_optional(&mut **tx)
         .await
-        .map_err(map_sqlx_err)?;
+        .map_err(map_sqlx_err)?
+        .ok_or_else(|| {
+            PortError::Conflict(
+                "reversal journal conflicts with an existing reversal or journal_id".to_owned(),
+            )
+        })?;
 
         let existing_id: Uuid = existing.get("id");
         let existing_fp: String = existing.get("canonical_fingerprint");

@@ -1033,3 +1033,192 @@ async fn d04_sandbox_ledger_posts_balanced_templates_and_enforces_invariants() {
         tx.rollback().await.expect("rb chk");
     }
 }
+
+#[tokio::test]
+async fn concurrent_ledger_idempotency_same_key_and_conflict_acceptance() {
+    let Some(db_url) = require_db_url() else {
+        return;
+    };
+    let pool = connect_runtime_pool(&db_url).await.expect("runtime pool");
+    let ctx = seed_test_tenant(&pool, "led-race").await;
+    let svc = D04SandboxLedgerService::new();
+    let repo = SqlxLedgerRepository;
+
+    let (_book_id, accounts) = {
+        let mut tx = begin_scoped_tx_static(&pool, &ctx).await.expect("tx prov");
+        let res = svc
+            .provision_sandbox_book_accounts_in_tx(&mut tx, &ctx, "race-inr", Currency::Inr)
+            .await
+            .expect("provision");
+        tx.commit().await.expect("commit prov");
+        res
+    };
+
+    // 1. Concurrent same source_event AND same journal_id with identical lines -> both Ok(jid), 1 journal.
+    let same_jid = JournalId::from_bytes([0xb1; 16]);
+    let same_ev = ev_id(&ctx, EconomicEventKind::PaymentCaptured, 0xb1);
+    let make_entry = |jid: JournalId, ev: EconomicEventIdentity, amt: i64| JournalEntryInput {
+        journal_id: jid,
+        tenant: ctx,
+        source_event: ev,
+        lines: vec![
+            JournalLineInput {
+                account_id: accounts.provider_receivable,
+                direction: JournalDirection::Debit,
+                amount: Money::inr(amt).expect("amt"),
+            },
+            JournalLineInput {
+                account_id: accounts.customer_collection_clearing,
+                direction: JournalDirection::Credit,
+                amount: Money::inr(amt).expect("amt"),
+            },
+        ],
+    };
+
+    let barrier = Arc::new(Barrier::new(2));
+    let (ra, rb) = tokio::join!(
+        {
+            let pool = &pool;
+            let repo = &repo;
+            let barrier = Arc::clone(&barrier);
+            let entry = make_entry(same_jid, same_ev, 5_000);
+            async move {
+                let mut tx = begin_scoped_tx_static(pool, &ctx).await.expect("tx a");
+                barrier.wait().await;
+                let out = repo.post_journal_in_tx(&mut tx, entry).await;
+                if out.is_ok() {
+                    tx.commit().await.expect("commit a");
+                } else {
+                    tx.rollback().await.expect("rb a");
+                }
+                out
+            }
+        },
+        {
+            let pool = &pool;
+            let repo = &repo;
+            let barrier = Arc::clone(&barrier);
+            let entry = make_entry(same_jid, same_ev, 5_000);
+            async move {
+                let mut tx = begin_scoped_tx_static(pool, &ctx).await.expect("tx b");
+                barrier.wait().await;
+                let out = repo.post_journal_in_tx(&mut tx, entry).await;
+                if out.is_ok() {
+                    tx.commit().await.expect("commit b");
+                } else {
+                    tx.rollback().await.expect("rb b");
+                }
+                out
+            }
+        }
+    );
+    assert_eq!(ra, Ok(same_jid));
+    assert_eq!(rb, Ok(same_jid));
+
+    // 2. Concurrent same source_event with conflicting amounts -> 1 Ok, 1 Conflict.
+    let conf_ev = ev_id(&ctx, EconomicEventKind::PaymentCaptured, 0xb2);
+    let barrier2 = Arc::new(Barrier::new(2));
+    let (ca, cb) = tokio::join!(
+        {
+            let pool = &pool;
+            let repo = &repo;
+            let barrier = Arc::clone(&barrier2);
+            let entry = make_entry(JournalId::from_bytes([0xb2; 16]), conf_ev, 5_000);
+            async move {
+                let mut tx = begin_scoped_tx_static(pool, &ctx).await.expect("tx ca");
+                barrier.wait().await;
+                let out = repo.post_journal_in_tx(&mut tx, entry).await;
+                if out.is_ok() {
+                    tx.commit().await.expect("commit ca");
+                } else {
+                    tx.rollback().await.expect("rb ca");
+                }
+                out
+            }
+        },
+        {
+            let pool = &pool;
+            let repo = &repo;
+            let barrier = Arc::clone(&barrier2);
+            let entry = make_entry(JournalId::from_bytes([0xb3; 16]), conf_ev, 6_000);
+            async move {
+                let mut tx = begin_scoped_tx_static(pool, &ctx).await.expect("tx cb");
+                barrier.wait().await;
+                let out = repo.post_journal_in_tx(&mut tx, entry).await;
+                if out.is_ok() {
+                    tx.commit().await.expect("commit cb");
+                } else {
+                    tx.rollback().await.expect("rb cb");
+                }
+                out
+            }
+        }
+    );
+    match (ca, cb) {
+        (Ok(_), Err(PortError::Conflict(_))) | (Err(PortError::Conflict(_)), Ok(_)) => {}
+        other => panic!("expected 1 Ok and 1 Conflict, got {other:?}"),
+    }
+
+    // 3. Concurrent reversal with same source_event AND same rev_jid -> both Ok(rev_jid).
+    let maker_id = DomainUuid::from_bytes([0xc1; 16]);
+    let checker_id = DomainUuid::from_bytes([0xc2; 16]);
+    let rev_jid = JournalId::from_bytes([0xb4; 16]);
+    let rev_ev = ev_id(&ctx, EconomicEventKind::AdjustmentPosted, 0xb4);
+    let approval = MakerCheckerApproval {
+        maker_id,
+        checker_id,
+        linked_journal_id: same_jid,
+        evidence_ref: "race-rev".to_owned(),
+    };
+    let barrier3 = Arc::new(Barrier::new(2));
+    let (rva, rvb) = tokio::join!(
+        {
+            let pool = &pool;
+            let svc = &svc;
+            let barrier = Arc::clone(&barrier3);
+            let approval = approval.clone();
+            async move {
+                let mut tx = begin_scoped_tx_static(pool, &ctx).await.expect("tx rva");
+                barrier.wait().await;
+                let out = svc
+                    .post_sandbox_reversal_in_tx(&mut tx, &ctx, rev_ev, rev_jid, &approval)
+                    .await;
+                if out.is_ok() {
+                    tx.commit().await.expect("commit rva");
+                } else {
+                    tx.rollback().await.expect("rb rva");
+                }
+                out
+            }
+        },
+        {
+            let pool = &pool;
+            let svc = &svc;
+            let barrier = Arc::clone(&barrier3);
+            let approval = approval.clone();
+            async move {
+                let mut tx = begin_scoped_tx_static(pool, &ctx).await.expect("tx rvb");
+                barrier.wait().await;
+                let out = svc
+                    .post_sandbox_reversal_in_tx(&mut tx, &ctx, rev_ev, rev_jid, &approval)
+                    .await;
+                if out.is_ok() {
+                    tx.commit().await.expect("commit rvb");
+                } else {
+                    tx.rollback().await.expect("rb rvb");
+                }
+                out
+            }
+        }
+    );
+    assert_eq!(rva, Ok(rev_jid));
+    assert_eq!(rvb, Ok(rev_jid));
+
+    let mut tx_chk = begin_scoped_tx_static(&pool, &ctx).await.expect("tx chk");
+    let total_journals: i64 = sqlx::query_scalar("SELECT count(*) FROM app.ledger_journals")
+        .fetch_one(&mut *tx_chk)
+        .await
+        .expect("count");
+    assert_eq!(total_journals, 3); // same_jid + 1 conf_ev + rev_jid
+    tx_chk.rollback().await.expect("rb chk");
+}

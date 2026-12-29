@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use domain::{EconomicEventKind, JournalDirection, JournalEntryInput, JournalId, PortError};
+use domain::{
+    EconomicEventKind, EnvironmentMode, JournalDirection, JournalEntryInput, JournalId, PortError,
+};
 use sqlx::types::Uuid;
 use sqlx::{Postgres, Row, Transaction};
 
@@ -147,25 +149,33 @@ impl SqlxLedgerTxPort for SqlxLedgerRepository {
             PortError::Validation("journal must have at least one line".to_owned())
         })?;
 
-        let inserted_journal_id: Option<Uuid> = sqlx::query_scalar(
+        let insert_sql = if entry.tenant.mode() == EnvironmentMode::Test {
+            "INSERT INTO app.ledger_journals
+               (id, tenant_id, mode, book_id, currency, event_id, event_kind, template_version, canonical_fingerprint)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+             ON CONFLICT DO NOTHING
+             RETURNING id"
+        } else {
             "INSERT INTO app.ledger_journals
                (id, tenant_id, mode, book_id, currency, event_id, event_kind, template_version, canonical_fingerprint)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
              ON CONFLICT (tenant_id, mode, event_id, event_kind, template_version) DO NOTHING
-             RETURNING id",
-        )
-        .bind(Uuid::from_bytes(*entry.journal_id.as_uuid().as_bytes()))
-        .bind(tenant_uuid)
-        .bind(mode_str)
-        .bind(book_id)
-        .bind(&currency_str)
-        .bind(event_uuid)
-        .bind(event_kind)
-        .bind(template_version)
-        .bind(&canonical_fingerprint)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(map_sqlx_err)?;
+             RETURNING id"
+        };
+
+        let inserted_journal_id: Option<Uuid> = sqlx::query_scalar(insert_sql)
+            .bind(Uuid::from_bytes(*entry.journal_id.as_uuid().as_bytes()))
+            .bind(tenant_uuid)
+            .bind(mode_str)
+            .bind(book_id)
+            .bind(&currency_str)
+            .bind(event_uuid)
+            .bind(event_kind)
+            .bind(template_version)
+            .bind(&canonical_fingerprint)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(map_sqlx_err)?;
 
         if let Some(journal_id) = inserted_journal_id {
             for line in &entry.lines {
@@ -203,9 +213,15 @@ impl SqlxLedgerTxPort for SqlxLedgerRepository {
         .bind(event_uuid)
         .bind(event_kind)
         .bind(template_version)
-        .fetch_one(&mut **tx)
+        .fetch_optional(&mut **tx)
         .await
-        .map_err(map_sqlx_err)?;
+        .map_err(map_sqlx_err)?
+        .ok_or_else(|| {
+            PortError::Conflict(
+                "ledger journal_id conflicts with an existing journal outside this EconomicEventIdentity"
+                    .to_owned(),
+            )
+        })?;
 
         let existing_id: Uuid = existing.get("id");
         let existing_fp: String = existing.get("canonical_fingerprint");
