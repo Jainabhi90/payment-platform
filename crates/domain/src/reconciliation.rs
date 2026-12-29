@@ -1,11 +1,17 @@
-//! Pure, read-only synthetic `Test`-mode reconciliation candidate evaluation (`REC-01` – `REC-04`).
+//! Pure, read-only synthetic `Test`-mode reconciliation candidate evaluation (partial `REC-01` – `REC-04`).
 //!
-//! **Scope Notice:** Evaluates caller-supplied validated synthetic records using explicit,
-//! caller-configured matching-key priorities, tolerances, and timing thresholds (no implicit
-//! production defaults). Produces transparent candidate outcomes (`auto_confirmed = false`)
-//! and fails closed on missing/conflicting/ambiguous keys, invalid config, unverified
-//! provenance, scope mismatch, or invalid timing. Never auto-confirms matches, triggers
-//! settlement, posts ledger entries, or asserts finality.
+//! **Scope & Authority Notice:**
+//! - Evaluates caller-supplied synthetic `Payment` records using explicit, caller-configured
+//!   matching-key priorities, fee/tax tolerance, unconfigured-key handling, and timing SLA
+//!   thresholds (no implicit production defaults).
+//! - `ReconSourceProvenance` is a **caller-supplied synthetic classification only**, not
+//!   cryptographic or database-verified evidence authority.
+//! - All returned `ReconCandidateOutcome` values are **advisory candidate classifications only**:
+//!   `auto_confirmed` is always `false`, never final, and never triggers settlement, ledger
+//!   posting, or state transitions.
+//! - Fails closed on `Live` mode, invalid config, missing/blank/whitespace-padded/oversized keys,
+//!   ambiguous or conflicting configured keys, unverified provenance, scope mismatch, future
+//!   timestamps, and unsupported record kinds (`Refund`, `Reversal`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,6 +20,8 @@ use crate::{
 };
 
 pub const MAX_RECON_CANDIDATES: usize = 10_000;
+pub const MAX_RECON_KEY_BYTES: usize = 256;
+pub const MAX_RECON_INPUT_BYTES: usize = 1_048_576;
 
 /// Explicit matching key kinds ordered by caller-configured priority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -24,7 +32,16 @@ pub enum ReconMatchKey {
     OrderRef,
 }
 
-/// All 13 PRD §3.5 reconciliation outcomes.
+impl ReconMatchKey {
+    const ALL: [Self; 4] = [
+        Self::Utr,
+        Self::ProviderRef,
+        Self::OperationId,
+        Self::OrderRef,
+    ];
+}
+
+/// PRD §3.5 reconciliation outcome vocabulary (advisory candidate labels only in this module).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReconOutcome {
     CleanMatch,
@@ -49,6 +66,7 @@ pub enum ReconRecordKind {
     Reversal,
 }
 
+/// Caller-supplied synthetic provenance classification (not verified bank/DB authority).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReconSourceProvenance {
     VerifiedInternal,
@@ -62,6 +80,9 @@ pub struct ReconPolicyConfig {
     pub key_priorities: Vec<ReconMatchKey>,
     pub fee_tax_tolerance_minor: i64,
     pub timing_open_sla_secs: u64,
+    /// Explicit policy for keys present on a record outside `key_priorities`:
+    /// `false` rejects unconfigured keys fail-closed; `true` explicitly ignores them.
+    pub ignore_unconfigured_keys: bool,
 }
 
 impl ReconPolicyConfig {
@@ -102,45 +123,86 @@ pub struct ReconMatchKeys {
 }
 
 impl ReconMatchKeys {
-    fn validate(&self) -> Result<(), ReconError> {
+    fn validate(
+        &self,
+        config: &ReconPolicyConfig,
+        aggregate_bytes: &mut usize,
+    ) -> Result<(), ReconError> {
         for (name, opt) in [
             ("utr", self.utr.as_deref()),
             ("provider_ref", self.provider_ref.as_deref()),
             ("order_ref", self.order_ref.as_deref()),
         ] {
-            if let Some(val) = opt
-                && val.trim().is_empty()
-            {
-                return Err(ReconError::InvalidMatchKeys(format!(
-                    "{name} must not be blank when present"
-                )));
+            if let Some(val) = opt {
+                if val.is_empty() || val != val.trim() {
+                    return Err(ReconError::InvalidMatchKeys(format!(
+                        "{name} must be non-empty without leading/trailing whitespace"
+                    )));
+                }
+                if val.len() > MAX_RECON_KEY_BYTES {
+                    return Err(ReconError::InvalidMatchKeys(format!(
+                        "{name} exceeds {MAX_RECON_KEY_BYTES}-byte limit"
+                    )));
+                }
+                *aggregate_bytes = aggregate_bytes
+                    .checked_add(val.len())
+                    .filter(|&n| n <= MAX_RECON_INPUT_BYTES)
+                    .ok_or(ReconError::InputBytesExceeded {
+                        max: MAX_RECON_INPUT_BYTES,
+                    })?;
             }
         }
-        if let Some(op_id) = self.operation_id
-            && op_id.as_uuid().is_nil()
-        {
+        if let Some(op_id) = self.operation_id {
+            if op_id.as_uuid().is_nil() {
+                return Err(ReconError::InvalidMatchKeys(
+                    "operation_id must not be nil when present".to_owned(),
+                ));
+            }
+            *aggregate_bytes = aggregate_bytes
+                .checked_add(36)
+                .filter(|&n| n <= MAX_RECON_INPUT_BYTES)
+                .ok_or(ReconError::InputBytesExceeded {
+                    max: MAX_RECON_INPUT_BYTES,
+                })?;
+        }
+
+        let has_configured_key = config
+            .key_priorities
+            .iter()
+            .any(|k| self.key_value(*k).is_some());
+        if !has_configured_key {
             return Err(ReconError::InvalidMatchKeys(
-                "operation_id must not be nil when present".to_owned(),
+                "record must contain at least one key in configured key_priorities".to_owned(),
             ));
         }
-        if self.utr.is_none()
-            && self.provider_ref.is_none()
-            && self.operation_id.is_none()
-            && self.order_ref.is_none()
-        {
-            return Err(ReconError::InvalidMatchKeys(
-                "at least one reconciliation match key must be present".to_owned(),
-            ));
+
+        if !config.ignore_unconfigured_keys {
+            for key in ReconMatchKey::ALL {
+                if !config.key_priorities.contains(&key) && self.key_value(key).is_some() {
+                    return Err(ReconError::InvalidMatchKeys(format!(
+                        "unconfigured key {key:?} present while ignore_unconfigured_keys is false"
+                    )));
+                }
+            }
         }
         Ok(())
     }
 
-    fn key_value(&self, key: ReconMatchKey) -> Option<String> {
+    fn key_value(&self, key: ReconMatchKey) -> Option<&str> {
         match key {
-            ReconMatchKey::Utr => self.utr.as_deref().map(|s| s.trim().to_owned()),
-            ReconMatchKey::ProviderRef => self.provider_ref.as_deref().map(|s| s.trim().to_owned()),
+            ReconMatchKey::Utr => self.utr.as_deref(),
+            ReconMatchKey::ProviderRef => self.provider_ref.as_deref(),
+            ReconMatchKey::OperationId => None,
+            ReconMatchKey::OrderRef => self.order_ref.as_deref(),
+        }
+    }
+
+    fn key_string(&self, key: ReconMatchKey) -> Option<String> {
+        match key {
+            ReconMatchKey::Utr => self.utr.clone(),
+            ReconMatchKey::ProviderRef => self.provider_ref.clone(),
             ReconMatchKey::OperationId => self.operation_id.map(|id| id.to_string()),
-            ReconMatchKey::OrderRef => self.order_ref.as_deref().map(|s| s.trim().to_owned()),
+            ReconMatchKey::OrderRef => self.order_ref.clone(),
         }
     }
 }
@@ -174,6 +236,7 @@ pub struct ReconObservedRecord {
 pub struct ReconCandidateOutcome {
     pub expected_id: Option<Uuid>,
     pub observed_id: Option<Uuid>,
+    /// Advisory classification only; never final.
     pub outcome: ReconOutcome,
     pub matched_by: Option<ReconMatchKey>,
     pub variance_minor: i64,
@@ -198,8 +261,12 @@ pub enum ReconError {
         count: usize,
         max: usize,
     },
+    InputBytesExceeded {
+        max: usize,
+    },
     ScopeMismatch,
     UnverifiedProvenance,
+    UnsupportedRecordKind(ReconRecordKind),
     DuplicateRecordId(Uuid),
     InvalidAmount(String),
     InvalidTiming(String),
@@ -214,7 +281,7 @@ pub enum ReconError {
     },
 }
 
-/// Evaluates bounded synthetic `Test`-mode reconciliation candidates against explicit config.
+/// Evaluates bounded synthetic `Test`-mode `Payment` reconciliation candidates against explicit config.
 pub fn evaluate_reconciliation_candidates(
     ctx: &TenantContext,
     config: &ReconPolicyConfig,
@@ -243,6 +310,7 @@ pub fn evaluate_reconciliation_candidates(
         });
     }
 
+    let mut aggregate_bytes: usize = 0;
     let mut expected_ids = BTreeSet::new();
     for rec in expected {
         if rec.id.is_nil() {
@@ -255,6 +323,9 @@ pub fn evaluate_reconciliation_candidates(
         }
         if rec.tenant_id != ctx.tenant_id() || rec.mode != EnvironmentMode::Test {
             return Err(ReconError::ScopeMismatch);
+        }
+        if rec.kind != ReconRecordKind::Payment {
+            return Err(ReconError::UnsupportedRecordKind(rec.kind));
         }
         if rec.provenance == ReconSourceProvenance::Unverified {
             return Err(ReconError::UnverifiedProvenance);
@@ -269,7 +340,7 @@ pub fn evaluate_reconciliation_candidates(
                 "expected occurred_at_epoch_secs exceeds evaluation_now_epoch_secs".to_owned(),
             ));
         }
-        rec.keys.validate()?;
+        rec.keys.validate(config, &mut aggregate_bytes)?;
     }
 
     let mut observed_ids = BTreeSet::new();
@@ -284,6 +355,9 @@ pub fn evaluate_reconciliation_candidates(
         }
         if rec.tenant_id != ctx.tenant_id() || rec.mode != EnvironmentMode::Test {
             return Err(ReconError::ScopeMismatch);
+        }
+        if rec.kind != ReconRecordKind::Payment {
+            return Err(ReconError::UnsupportedRecordKind(rec.kind));
         }
         if rec.provenance == ReconSourceProvenance::Unverified {
             return Err(ReconError::UnverifiedProvenance);
@@ -305,16 +379,16 @@ pub fn evaluate_reconciliation_candidates(
                 "observed occurred_at_epoch_secs exceeds evaluation_now_epoch_secs".to_owned(),
             ));
         }
-        rec.keys.validate()?;
+        rec.keys.validate(config, &mut aggregate_bytes)?;
     }
 
-    // Build per-key indices for both expected and observed, failing closed on ambiguous duplicate keys.
+    // Build per-key indices for configured keys, failing closed on ambiguous duplicates.
     let mut obs_index: BTreeMap<(ReconMatchKey, String), usize> = BTreeMap::new();
     let mut exp_key_seen: BTreeSet<(ReconMatchKey, String)> = BTreeSet::new();
 
     for key in &config.key_priorities {
         for (idx, rec) in observed.iter().enumerate() {
-            if let Some(val) = rec.keys.key_value(*key)
+            if let Some(val) = rec.keys.key_string(*key)
                 && obs_index.insert((*key, val.clone()), idx).is_some()
             {
                 return Err(ReconError::AmbiguousKey {
@@ -324,7 +398,7 @@ pub fn evaluate_reconciliation_candidates(
             }
         }
         for rec in expected {
-            if let Some(val) = rec.keys.key_value(*key)
+            if let Some(val) = rec.keys.key_string(*key)
                 && !exp_key_seen.insert((*key, val.clone()))
             {
                 return Err(ReconError::AmbiguousKey {
@@ -341,7 +415,7 @@ pub fn evaluate_reconciliation_candidates(
     for exp in expected {
         let mut chosen: Option<(ReconMatchKey, usize)> = None;
         for key in &config.key_priorities {
-            if let Some(val) = exp.keys.key_value(*key)
+            if let Some(val) = exp.keys.key_string(*key)
                 && let Some(&obs_idx) = obs_index.get(&(*key, val))
             {
                 if let Some((_, first_idx)) = chosen {
@@ -362,36 +436,40 @@ pub fn evaluate_reconciliation_candidates(
                 if matched_obs[obs_idx] {
                     return Err(ReconError::AmbiguousKey {
                         key: matched_key,
-                        value: exp.keys.key_value(matched_key).unwrap_or_default(),
+                        value: exp.keys.key_string(matched_key).unwrap_or_default(),
                     });
                 }
-                matched_obs[obs_idx] = true;
                 let obs = &observed[obs_idx];
 
-                let (outcome, variance_minor, requires_manual_review) = if exp.kind != obs.kind {
-                    let delta = exp
-                        .expected_amount
-                        .amount_minor()
-                        .checked_sub(obs.observed_amount.amount_minor())
-                        .ok_or_else(|| ReconError::InvalidAmount("variance overflow".to_owned()))?;
-                    (ReconOutcome::RefundMismatch, delta, true)
-                } else {
-                    let delta = exp
-                        .expected_amount
-                        .amount_minor()
-                        .checked_sub(obs.observed_amount.amount_minor())
-                        .ok_or_else(|| ReconError::InvalidAmount("variance overflow".to_owned()))?;
-                    if delta == 0 {
-                        (ReconOutcome::CleanMatch, 0, false)
-                    } else if let Some(fee) = obs.reported_fee_tax
-                        && delta > 0
-                        && fee.amount_minor() == delta
-                        && delta <= config.fee_tax_tolerance_minor
+                // Every configured secondary key present on BOTH sides must agree.
+                for key in &config.key_priorities {
+                    if let (Some(e_val), Some(o_val)) =
+                        (exp.keys.key_string(*key), obs.keys.key_string(*key))
+                        && e_val != o_val
                     {
-                        (ReconOutcome::FeeTaxVariance, delta, true)
-                    } else {
-                        (ReconOutcome::AmountVariance, delta, true)
+                        return Err(ReconError::ConflictingKeys {
+                            expected_id: exp.id,
+                            key: *key,
+                        });
                     }
+                }
+
+                matched_obs[obs_idx] = true;
+                let delta = exp
+                    .expected_amount
+                    .amount_minor()
+                    .checked_sub(obs.observed_amount.amount_minor())
+                    .ok_or_else(|| ReconError::InvalidAmount("variance overflow".to_owned()))?;
+                let (outcome, variance_minor, requires_manual_review) = if delta == 0 {
+                    (ReconOutcome::CleanMatch, 0, false)
+                } else if let Some(fee) = obs.reported_fee_tax
+                    && delta > 0
+                    && fee.amount_minor() == delta
+                    && delta <= config.fee_tax_tolerance_minor
+                {
+                    (ReconOutcome::FeeTaxVariance, delta, true)
+                } else {
+                    (ReconOutcome::AmountVariance, delta, true)
                 };
 
                 candidates.push(ReconCandidateOutcome {
@@ -409,12 +487,7 @@ pub fn evaluate_reconciliation_candidates(
                 let outcome = if age <= config.timing_open_sla_secs {
                     ReconOutcome::TimingOpen
                 } else {
-                    match exp.kind {
-                        ReconRecordKind::Payment => ReconOutcome::SettlementLate,
-                        ReconRecordKind::Refund | ReconRecordKind::Reversal => {
-                            ReconOutcome::ReversalOverdue
-                        }
-                    }
+                    ReconOutcome::SettlementLate
                 };
                 candidates.push(ReconCandidateOutcome {
                     expected_id: Some(exp.id),
@@ -468,6 +541,7 @@ mod tests {
             ],
             fee_tax_tolerance_minor: 500,
             timing_open_sla_secs: 300,
+            ignore_unconfigured_keys: false,
         }
     }
 
@@ -524,7 +598,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_live_mode_invalid_config_scope_provenance_and_future_timing() {
+    fn rejects_live_mode_invalid_config_scope_provenance_timing_and_unsupported_kinds() {
         let ctx = test_ctx();
         let live_ctx = TenantContext::new(ctx.tenant_id(), EnvironmentMode::Live);
         let cfg = test_config();
@@ -570,6 +644,13 @@ mod tests {
             evaluate_reconciliation_candidates(&ctx, &cfg, 200, &exp, &future_obs),
             Err(ReconError::InvalidTiming(_))
         ));
+
+        let mut refund_exp = exp.clone();
+        refund_exp[0].kind = ReconRecordKind::Refund;
+        assert_eq!(
+            evaluate_reconciliation_candidates(&ctx, &cfg, 200, &refund_exp, &obs),
+            Err(ReconError::UnsupportedRecordKind(ReconRecordKind::Refund))
+        );
     }
 
     #[test]
@@ -577,22 +658,16 @@ mod tests {
         let ctx = test_ctx();
         let cfg = test_config();
         let exp = [
-            // 1. Clean match by Utr (higher priority than ProviderRef)
             exp_rec(&ctx, 1, 10_000, 100, Some("UTR1"), Some("PR1")),
-            // 2. FeeTaxVariance right at tolerance boundary (500 == 500)
             exp_rec(&ctx, 2, 10_000, 100, None, Some("PR2")),
-            // 3. AmountVariance just above tolerance boundary (501 > 500)
             exp_rec(&ctx, 3, 10_000, 100, None, Some("PR3")),
-            // 4. TimingOpen right at SLA boundary (500 - 200 == 300)
             exp_rec(&ctx, 4, 10_000, 200, Some("UTR4"), None),
-            // 5. SettlementLate just past SLA boundary (500 - 199 == 301)
             exp_rec(&ctx, 5, 10_000, 199, Some("UTR5"), None),
         ];
         let obs = [
             obs_rec(&ctx, 11, 10_000, None, 105, Some("UTR1"), Some("PR1")),
             obs_rec(&ctx, 12, 9_500, Some(500), 105, None, Some("PR2")),
             obs_rec(&ctx, 13, 9_499, Some(501), 105, None, Some("PR3")),
-            // Unmatched observation -> MissingPayment
             obs_rec(&ctx, 14, 7_000, None, 105, Some("UTR-ORPHAN"), None),
         ];
 
@@ -617,7 +692,7 @@ mod tests {
     }
 
     #[test]
-    fn fails_closed_on_ambiguous_or_conflicting_keys() {
+    fn fails_closed_on_ambiguous_or_conflicting_secondary_and_cross_row_keys() {
         let ctx = test_ctx();
         let cfg = test_config();
 
@@ -635,7 +710,49 @@ mod tests {
             })
         );
 
-        // Conflicting keys: expected UTR1 -> obs 11, ProviderRef PR2 -> obs 12
+        // Same-pair secondary key conflict: UTR matches, ProviderRef X != Y (even when Y is nowhere else)
+        let sec_exp = [exp_rec(&ctx, 1, 10_000, 100, Some("UTR1"), Some("PR-X"))];
+        let sec_obs = [obs_rec(
+            &ctx,
+            11,
+            10_000,
+            None,
+            100,
+            Some("UTR1"),
+            Some("PR-Y"),
+        )];
+        assert_eq!(
+            evaluate_reconciliation_candidates(&ctx, &cfg, 200, &sec_exp, &sec_obs),
+            Err(ReconError::ConflictingKeys {
+                expected_id: Uuid::from_bytes([1; 16]),
+                key: ReconMatchKey::ProviderRef,
+            })
+        );
+
+        // Reverse-priority secondary key conflict: ProviderRef matches, UTR A != B
+        let rev_cfg = ReconPolicyConfig {
+            key_priorities: vec![ReconMatchKey::ProviderRef, ReconMatchKey::Utr],
+            ..cfg.clone()
+        };
+        let rev_exp = [exp_rec(&ctx, 1, 10_000, 100, Some("UTR-A"), Some("PR-1"))];
+        let rev_obs = [obs_rec(
+            &ctx,
+            11,
+            10_000,
+            None,
+            100,
+            Some("UTR-B"),
+            Some("PR-1"),
+        )];
+        assert_eq!(
+            evaluate_reconciliation_candidates(&ctx, &rev_cfg, 200, &rev_exp, &rev_obs),
+            Err(ReconError::ConflictingKeys {
+                expected_id: Uuid::from_bytes([1; 16]),
+                key: ReconMatchKey::Utr,
+            })
+        );
+
+        // Cross-row conflict: expected UTR1 -> obs 11, ProviderRef PR2 -> obs 12
         let conf_exp = [exp_rec(&ctx, 1, 10_000, 100, Some("UTR1"), Some("PR2"))];
         let conf_obs = [
             obs_rec(&ctx, 11, 10_000, None, 100, Some("UTR1"), None),
@@ -646,6 +763,101 @@ mod tests {
             Err(ReconError::ConflictingKeys {
                 expected_id: Uuid::from_bytes([1; 16]),
                 key: ReconMatchKey::ProviderRef,
+            })
+        );
+    }
+
+    #[test]
+    fn enforces_configured_key_presence_unconfigured_policy_whitespace_and_byte_bounds() {
+        let ctx = test_ctx();
+        let utr_only_strict = ReconPolicyConfig {
+            key_priorities: vec![ReconMatchKey::Utr],
+            fee_tax_tolerance_minor: 500,
+            timing_open_sla_secs: 300,
+            ignore_unconfigured_keys: false,
+        };
+
+        // Record containing only unconfigured ProviderRef fails closed (not TimingOpen)
+        let exp_unconfigured_only = [exp_rec(&ctx, 1, 10_000, 100, None, Some("PR1"))];
+        let obs_ok = [obs_rec(&ctx, 2, 10_000, None, 100, Some("UTR1"), None)];
+        assert!(matches!(
+            evaluate_reconciliation_candidates(
+                &ctx,
+                &utr_only_strict,
+                200,
+                &exp_unconfigured_only,
+                &obs_ok
+            ),
+            Err(ReconError::InvalidMatchKeys(_))
+        ));
+
+        // Record with UTR + unconfigured ProviderRef rejected when ignore_unconfigured_keys = false,
+        // allowed when ignore_unconfigured_keys = true
+        let exp_both = [exp_rec(&ctx, 1, 10_000, 100, Some("UTR1"), Some("PR1"))];
+        assert!(matches!(
+            evaluate_reconciliation_candidates(&ctx, &utr_only_strict, 200, &exp_both, &obs_ok),
+            Err(ReconError::InvalidMatchKeys(_))
+        ));
+        let utr_only_ignore = ReconPolicyConfig {
+            ignore_unconfigured_keys: true,
+            ..utr_only_strict
+        };
+        assert!(
+            evaluate_reconciliation_candidates(&ctx, &utr_only_ignore, 200, &exp_both, &obs_ok)
+                .is_ok()
+        );
+
+        // Whitespace-padded key rejected (no hidden trim collision)
+        let ws_exp = [exp_rec(&ctx, 1, 10_000, 100, Some("UTR1 "), None)];
+        assert!(matches!(
+            evaluate_reconciliation_candidates(&ctx, &test_config(), 200, &ws_exp, &obs_ok),
+            Err(ReconError::InvalidMatchKeys(_))
+        ));
+
+        // Exact 256-byte key passes; 257-byte key fails
+        let key_256 = "u".repeat(MAX_RECON_KEY_BYTES);
+        let key_257 = "u".repeat(MAX_RECON_KEY_BYTES + 1);
+        let exp_256 = [exp_rec(&ctx, 1, 10_000, 100, Some(&key_256), None)];
+        let obs_256 = [obs_rec(&ctx, 2, 10_000, None, 100, Some(&key_256), None)];
+        assert!(
+            evaluate_reconciliation_candidates(&ctx, &test_config(), 200, &exp_256, &obs_256)
+                .is_ok()
+        );
+
+        let exp_257 = [exp_rec(&ctx, 1, 10_000, 100, Some(&key_257), None)];
+        assert!(matches!(
+            evaluate_reconciliation_candidates(&ctx, &test_config(), 200, &exp_257, &obs_256),
+            Err(ReconError::InvalidMatchKeys(_))
+        ));
+
+        // Aggregate key bytes > 1 MiB (4,100 * 256 = 1,049,600 > 1,048,576) fails closed
+        let large_exp: Vec<ReconExpectedRecord> = (0..4100_u32)
+            .map(|i| {
+                let mut id_bytes = [0_u8; 16];
+                id_bytes[..4].copy_from_slice(&i.to_le_bytes());
+                id_bytes[15] = 1;
+                let k = format!("u-{i:04}-{}", "x".repeat(249));
+                ReconExpectedRecord {
+                    id: Uuid::from_bytes(id_bytes),
+                    tenant_id: ctx.tenant_id(),
+                    mode: ctx.mode(),
+                    kind: ReconRecordKind::Payment,
+                    provenance: ReconSourceProvenance::VerifiedInternal,
+                    expected_amount: Money::inr(100).expect("inr"),
+                    occurred_at_epoch_secs: 100,
+                    keys: ReconMatchKeys {
+                        utr: Some(k),
+                        provider_ref: None,
+                        operation_id: None,
+                        order_ref: None,
+                    },
+                }
+            })
+            .collect();
+        assert_eq!(
+            evaluate_reconciliation_candidates(&ctx, &test_config(), 200, &large_exp, &[]),
+            Err(ReconError::InputBytesExceeded {
+                max: MAX_RECON_INPUT_BYTES
             })
         );
     }

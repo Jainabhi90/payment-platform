@@ -30,9 +30,10 @@ pub use ports::{
     NormalizedProviderResponse, PortError, ProviderCapabilities, ProviderPort,
 };
 pub use reconciliation::{
-    MAX_RECON_CANDIDATES, ReconCandidateOutcome, ReconError, ReconEvaluationReport,
-    ReconExpectedRecord, ReconMatchKey, ReconMatchKeys, ReconObservedRecord, ReconOutcome,
-    ReconPolicyConfig, ReconRecordKind, ReconSourceProvenance, evaluate_reconciliation_candidates,
+    MAX_RECON_CANDIDATES, MAX_RECON_INPUT_BYTES, MAX_RECON_KEY_BYTES, ReconCandidateOutcome,
+    ReconError, ReconEvaluationReport, ReconExpectedRecord, ReconMatchKey, ReconMatchKeys,
+    ReconObservedRecord, ReconOutcome, ReconPolicyConfig, ReconRecordKind, ReconSourceProvenance,
+    evaluate_reconciliation_candidates,
 };
 pub use settlement_allocation::{
     AllocationPairing, ExpectedBatchLine, SettlementAllocationError, SettlementObservation,
