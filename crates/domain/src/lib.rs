@@ -5,6 +5,7 @@ pub mod money;
 pub mod payment;
 pub mod payment_link;
 pub mod ports;
+pub mod reconciliation;
 pub mod settlement_allocation;
 pub mod state;
 pub mod tenant;
@@ -27,6 +28,11 @@ pub use ports::{
     InitiatePaymentCmd, InitiateRefundCmd, InquirePaymentQuery, InquireRefundQuery,
     JournalDirection, JournalEntryInput, JournalLineInput, LedgerTxPort, LedgerValidationError,
     NormalizedProviderResponse, PortError, ProviderCapabilities, ProviderPort,
+};
+pub use reconciliation::{
+    MAX_RECON_CANDIDATES, ReconCandidateOutcome, ReconError, ReconEvaluationReport,
+    ReconExpectedRecord, ReconMatchKey, ReconMatchKeys, ReconObservedRecord, ReconOutcome,
+    ReconPolicyConfig, ReconRecordKind, ReconSourceProvenance, evaluate_reconciliation_candidates,
 };
 pub use settlement_allocation::{
     AllocationPairing, ExpectedBatchLine, SettlementAllocationError, SettlementObservation,
