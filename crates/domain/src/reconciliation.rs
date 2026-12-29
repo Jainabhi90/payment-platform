@@ -42,6 +42,13 @@ impl ReconMatchKey {
 }
 
 /// PRD §3.5 reconciliation outcome vocabulary (advisory candidate labels only in this module).
+///
+/// Currently emitted by `evaluate_reconciliation_candidates`:
+/// `CleanMatch`, `FeeTaxVariance`, `AmountVariance`, `TimingOpen`, `SettlementLate`,
+/// and `MissingPayment`.
+/// Reserved PRD §3.5 labels not emitted by this slice: `MissingSettlement`, `Duplicate`,
+/// `RefundMismatch`, `DisputeUnposted`, `SettlementFailed`, `ReversalOverdue`, `SourceDataInvalid`.
+/// Note: duplicate keys on either side intentionally fail closed with `ReconError::AmbiguousKey`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReconOutcome {
     CleanMatch,
@@ -166,10 +173,7 @@ impl ReconMatchKeys {
                 })?;
         }
 
-        let has_configured_key = config
-            .key_priorities
-            .iter()
-            .any(|k| self.key_value(*k).is_some());
+        let has_configured_key = config.key_priorities.iter().any(|k| self.has_key(*k));
         if !has_configured_key {
             return Err(ReconError::InvalidMatchKeys(
                 "record must contain at least one key in configured key_priorities".to_owned(),
@@ -178,7 +182,7 @@ impl ReconMatchKeys {
 
         if !config.ignore_unconfigured_keys {
             for key in ReconMatchKey::ALL {
-                if !config.key_priorities.contains(&key) && self.key_value(key).is_some() {
+                if !config.key_priorities.contains(&key) && self.has_key(key) {
                     return Err(ReconError::InvalidMatchKeys(format!(
                         "unconfigured key {key:?} present while ignore_unconfigured_keys is false"
                     )));
@@ -188,12 +192,12 @@ impl ReconMatchKeys {
         Ok(())
     }
 
-    fn key_value(&self, key: ReconMatchKey) -> Option<&str> {
+    const fn has_key(&self, key: ReconMatchKey) -> bool {
         match key {
-            ReconMatchKey::Utr => self.utr.as_deref(),
-            ReconMatchKey::ProviderRef => self.provider_ref.as_deref(),
-            ReconMatchKey::OperationId => None,
-            ReconMatchKey::OrderRef => self.order_ref.as_deref(),
+            ReconMatchKey::Utr => self.utr.is_some(),
+            ReconMatchKey::ProviderRef => self.provider_ref.is_some(),
+            ReconMatchKey::OperationId => self.operation_id.is_some(),
+            ReconMatchKey::OrderRef => self.order_ref.is_some(),
         }
     }
 
@@ -239,6 +243,9 @@ pub struct ReconCandidateOutcome {
     /// Advisory classification only; never final.
     pub outcome: ReconOutcome,
     pub matched_by: Option<ReconMatchKey>,
+    /// Signed `expected_amount - observed_amount` for matched pairs; `+expected_amount` for
+    /// unmatched expected records (`TimingOpen`/`SettlementLate`); `+observed_amount` for
+    /// unmatched observed records (`MissingPayment`, `expected_id: None`).
     pub variance_minor: i64,
     pub requires_manual_review: bool,
     /// Always `false` — pure candidate evaluation never auto-confirms finality.
@@ -461,7 +468,11 @@ pub fn evaluate_reconciliation_candidates(
                     .checked_sub(obs.observed_amount.amount_minor())
                     .ok_or_else(|| ReconError::InvalidAmount("variance overflow".to_owned()))?;
                 let (outcome, variance_minor, requires_manual_review) = if delta == 0 {
-                    (ReconOutcome::CleanMatch, 0, false)
+                    if obs.reported_fee_tax.is_some_and(|f| !f.is_zero()) {
+                        (ReconOutcome::AmountVariance, 0, true)
+                    } else {
+                        (ReconOutcome::CleanMatch, 0, false)
+                    }
                 } else if let Some(fee) = obs.reported_fee_tax
                     && delta > 0
                     && fee.amount_minor() == delta
@@ -860,5 +871,90 @@ mod tests {
                 max: MAX_RECON_INPUT_BYTES
             })
         );
+    }
+
+    #[test]
+    fn handles_operation_id_keys_and_zero_delta_with_nonzero_fee_tax() {
+        let ctx = test_ctx();
+        let op1 = OperationId::from_bytes([0xaa; 16]);
+        let op2 = OperationId::from_bytes([0xbb; 16]);
+
+        // OperationId-only configured matching succeeds
+        let op_only_cfg = ReconPolicyConfig {
+            key_priorities: vec![ReconMatchKey::OperationId],
+            fee_tax_tolerance_minor: 500,
+            timing_open_sla_secs: 300,
+            ignore_unconfigured_keys: false,
+        };
+        let mut op_exp = exp_rec(&ctx, 1, 10_000, 100, None, None);
+        op_exp.keys.operation_id = Some(op1);
+        let mut op_obs = obs_rec(&ctx, 2, 10_000, None, 100, None, None);
+        op_obs.keys.operation_id = Some(op1);
+
+        let report =
+            evaluate_reconciliation_candidates(&ctx, &op_only_cfg, 200, &[op_exp], &[op_obs])
+                .expect("OperationId-only match should succeed");
+        assert_eq!(report.candidates[0].outcome, ReconOutcome::CleanMatch);
+        assert_eq!(
+            report.candidates[0].matched_by,
+            Some(ReconMatchKey::OperationId)
+        );
+
+        // Strict unconfigured OperationId is rejected when ignore_unconfigured_keys = false,
+        // and allowed when ignore_unconfigured_keys = true
+        let utr_strict = ReconPolicyConfig {
+            key_priorities: vec![ReconMatchKey::Utr],
+            fee_tax_tolerance_minor: 500,
+            timing_open_sla_secs: 300,
+            ignore_unconfigured_keys: false,
+        };
+        let mut unconf_exp = exp_rec(&ctx, 1, 10_000, 100, Some("UTR1"), None);
+        unconf_exp.keys.operation_id = Some(op1);
+        let ok_obs = [obs_rec(&ctx, 2, 10_000, None, 100, Some("UTR1"), None)];
+        assert!(matches!(
+            evaluate_reconciliation_candidates(
+                &ctx,
+                &utr_strict,
+                200,
+                std::slice::from_ref(&unconf_exp),
+                &ok_obs
+            ),
+            Err(ReconError::InvalidMatchKeys(_))
+        ));
+        let utr_ignore = ReconPolicyConfig {
+            ignore_unconfigured_keys: true,
+            ..utr_strict
+        };
+        assert!(
+            evaluate_reconciliation_candidates(&ctx, &utr_ignore, 200, &[unconf_exp], &ok_obs)
+                .is_ok()
+        );
+
+        // Configured secondary conflicting OperationId fails closed
+        let mut sec_exp = exp_rec(&ctx, 1, 10_000, 100, Some("UTR1"), None);
+        sec_exp.keys.operation_id = Some(op1);
+        let mut sec_obs = obs_rec(&ctx, 2, 10_000, None, 100, Some("UTR1"), None);
+        sec_obs.keys.operation_id = Some(op2);
+        assert_eq!(
+            evaluate_reconciliation_candidates(&ctx, &test_config(), 200, &[sec_exp], &[sec_obs]),
+            Err(ReconError::ConflictingKeys {
+                expected_id: Uuid::from_bytes([1; 16]),
+                key: ReconMatchKey::OperationId,
+            })
+        );
+
+        // delta == 0 with nonzero reported_fee_tax requires manual review (not CleanMatch)
+        let fee_exp = [exp_rec(&ctx, 1, 10_000, 100, Some("UTR1"), None)];
+        let fee_obs = [obs_rec(&ctx, 2, 10_000, Some(100), 100, Some("UTR1"), None)];
+        let fee_report =
+            evaluate_reconciliation_candidates(&ctx, &test_config(), 200, &fee_exp, &fee_obs)
+                .expect("zero delta with nonzero fee returns advisory review-required outcome");
+        assert_eq!(
+            fee_report.candidates[0].outcome,
+            ReconOutcome::AmountVariance
+        );
+        assert_eq!(fee_report.candidates[0].variance_minor, 0);
+        assert!(fee_report.candidates[0].requires_manual_review);
+        assert!(!fee_report.candidates[0].auto_confirmed);
     }
 }
