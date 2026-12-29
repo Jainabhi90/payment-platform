@@ -1115,7 +1115,8 @@ async fn concurrent_ledger_idempotency_same_key_and_conflict_acceptance() {
     assert_eq!(ra, Ok(same_jid));
     assert_eq!(rb, Ok(same_jid));
 
-    // 2. Concurrent same source_event with conflicting amounts -> 1 Ok, 1 Conflict.
+    // 2. Concurrent same source_event AND same journal_id with conflicting amounts -> 1 Ok, 1 Conflict.
+    let conf_jid = JournalId::from_bytes([0xb2; 16]);
     let conf_ev = ev_id(&ctx, EconomicEventKind::PaymentCaptured, 0xb2);
     let barrier2 = Arc::new(Barrier::new(2));
     let (ca, cb) = tokio::join!(
@@ -1123,7 +1124,7 @@ async fn concurrent_ledger_idempotency_same_key_and_conflict_acceptance() {
             let pool = &pool;
             let repo = &repo;
             let barrier = Arc::clone(&barrier2);
-            let entry = make_entry(JournalId::from_bytes([0xb2; 16]), conf_ev, 5_000);
+            let entry = make_entry(conf_jid, conf_ev, 5_000);
             async move {
                 let mut tx = begin_scoped_tx_static(pool, &ctx).await.expect("tx ca");
                 barrier.wait().await;
@@ -1140,7 +1141,7 @@ async fn concurrent_ledger_idempotency_same_key_and_conflict_acceptance() {
             let pool = &pool;
             let repo = &repo;
             let barrier = Arc::clone(&barrier2);
-            let entry = make_entry(JournalId::from_bytes([0xb3; 16]), conf_ev, 6_000);
+            let entry = make_entry(conf_jid, conf_ev, 6_000);
             async move {
                 let mut tx = begin_scoped_tx_static(pool, &ctx).await.expect("tx cb");
                 barrier.wait().await;
@@ -1155,11 +1156,81 @@ async fn concurrent_ledger_idempotency_same_key_and_conflict_acceptance() {
         }
     );
     match (ca, cb) {
-        (Ok(_), Err(PortError::Conflict(_))) | (Err(PortError::Conflict(_)), Ok(_)) => {}
+        (Ok(jid), Err(PortError::Conflict(_))) | (Err(PortError::Conflict(_)), Ok(jid)) => {
+            assert_eq!(jid, conf_jid);
+        }
         other => panic!("expected 1 Ok and 1 Conflict, got {other:?}"),
     }
 
-    // 3. Concurrent reversal with same source_event AND same rev_jid -> both Ok(rev_jid).
+    // 3. Same journal_id + distinct event_id -> Conflict, tx remains usable, no journal under losing event.
+    {
+        let mut tx_distinct = begin_scoped_tx_static(&pool, &ctx).await.expect("tx dist");
+        let losing_ev = ev_id(&ctx, EconomicEventKind::PaymentCaptured, 0xb6);
+        let res = repo
+            .post_journal_in_tx(&mut tx_distinct, make_entry(same_jid, losing_ev, 5_000))
+            .await;
+        assert!(matches!(res, Err(PortError::Conflict(_))));
+        let usable: i32 = sqlx::query_scalar("SELECT 1")
+            .fetch_one(&mut *tx_distinct)
+            .await
+            .expect("tx remains usable after ON CONFLICT DO NOTHING collision");
+        assert_eq!(usable, 1);
+        let losing_cnt: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM app.ledger_journals WHERE event_id = $1")
+                .bind(Uuid::from_bytes(*losing_ev.event_id.as_uuid().as_bytes()))
+                .fetch_one(&mut *tx_distinct)
+                .await
+                .expect("losing_cnt");
+        assert_eq!(losing_cnt, 0);
+        tx_distinct.rollback().await.expect("rb dist");
+    }
+
+    // 4. Out-of-scope tenant collision on same journal_id -> Conflict, zero cross-scope replay/disclosure.
+    {
+        let other_ctx = seed_test_tenant(&pool, "led-race-other").await;
+        let mut tx_other_prov = begin_scoped_tx_static(&pool, &other_ctx)
+            .await
+            .expect("tx other prov");
+        let (_b, other_accts) = svc
+            .provision_sandbox_book_accounts_in_tx(
+                &mut tx_other_prov,
+                &other_ctx,
+                "race-other-inr",
+                Currency::Inr,
+            )
+            .await
+            .expect("prov other");
+        let other_entry = JournalEntryInput {
+            journal_id: same_jid,
+            tenant: other_ctx,
+            source_event: ev_id(&other_ctx, EconomicEventKind::PaymentCaptured, 0xb1),
+            lines: vec![
+                JournalLineInput {
+                    account_id: other_accts.provider_receivable,
+                    direction: JournalDirection::Debit,
+                    amount: Money::inr(5_000).expect("5000"),
+                },
+                JournalLineInput {
+                    account_id: other_accts.customer_collection_clearing,
+                    direction: JournalDirection::Credit,
+                    amount: Money::inr(5_000).expect("5000"),
+                },
+            ],
+        };
+        assert!(matches!(
+            repo.post_journal_in_tx(&mut tx_other_prov, other_entry)
+                .await,
+            Err(PortError::Conflict(_))
+        ));
+        let other_j_cnt: i64 = sqlx::query_scalar("SELECT count(*) FROM app.ledger_journals")
+            .fetch_one(&mut *tx_other_prov)
+            .await
+            .expect("other_j_cnt");
+        assert_eq!(other_j_cnt, 0);
+        tx_other_prov.rollback().await.expect("rb other prov");
+    }
+
+    // 5. Concurrent reversal with same source_event AND same rev_jid -> both Ok(rev_jid).
     let maker_id = DomainUuid::from_bytes([0xc1; 16]);
     let checker_id = DomainUuid::from_bytes([0xc2; 16]);
     let rev_jid = JournalId::from_bytes([0xb4; 16]);
@@ -1214,11 +1285,74 @@ async fn concurrent_ledger_idempotency_same_key_and_conflict_acceptance() {
     assert_eq!(rva, Ok(rev_jid));
     assert_eq!(rvb, Ok(rev_jid));
 
+    // 6. Verify exact persisted journal count AND exact persisted line multiset/amounts per journal.
     let mut tx_chk = begin_scoped_tx_static(&pool, &ctx).await.expect("tx chk");
     let total_journals: i64 = sqlx::query_scalar("SELECT count(*) FROM app.ledger_journals")
         .fetch_one(&mut *tx_chk)
         .await
         .expect("count");
-    assert_eq!(total_journals, 3); // same_jid + 1 conf_ev + rev_jid
+    assert_eq!(total_journals, 3); // same_jid + conf_jid + rev_jid
+
+    let total_lines: i64 = sqlx::query_scalar("SELECT count(*) FROM app.ledger_lines")
+        .fetch_one(&mut *tx_chk)
+        .await
+        .expect("line count");
+    assert_eq!(total_lines, 6); // 2 lines per journal, no duplicate balanced lines
+
+    let load_lines = |jid: JournalId| {
+        let j_uuid = Uuid::from_bytes(*jid.as_uuid().as_bytes());
+        async move { j_uuid }
+    };
+    let same_lines: Vec<(Uuid, String, i64)> = sqlx::query_as(
+        "SELECT account_id, direction, amount_minor
+         FROM app.ledger_lines
+         WHERE journal_id = $1
+         ORDER BY direction, account_id",
+    )
+    .bind(load_lines(same_jid).await)
+    .fetch_all(&mut *tx_chk)
+    .await
+    .expect("same_lines");
+    assert_eq!(
+        same_lines,
+        vec![
+            (
+                Uuid::from_bytes(*accounts.customer_collection_clearing.as_uuid().as_bytes()),
+                "CREDIT".to_owned(),
+                5_000
+            ),
+            (
+                Uuid::from_bytes(*accounts.provider_receivable.as_uuid().as_bytes()),
+                "DEBIT".to_owned(),
+                5_000
+            ),
+        ]
+    );
+
+    let rev_lines: Vec<(Uuid, String, i64)> = sqlx::query_as(
+        "SELECT account_id, direction, amount_minor
+         FROM app.ledger_lines
+         WHERE journal_id = $1
+         ORDER BY direction, account_id",
+    )
+    .bind(load_lines(rev_jid).await)
+    .fetch_all(&mut *tx_chk)
+    .await
+    .expect("rev_lines");
+    assert_eq!(
+        rev_lines,
+        vec![
+            (
+                Uuid::from_bytes(*accounts.provider_receivable.as_uuid().as_bytes()),
+                "CREDIT".to_owned(),
+                5_000
+            ),
+            (
+                Uuid::from_bytes(*accounts.customer_collection_clearing.as_uuid().as_bytes()),
+                "DEBIT".to_owned(),
+                5_000
+            ),
+        ]
+    );
     tx_chk.rollback().await.expect("rb chk");
 }

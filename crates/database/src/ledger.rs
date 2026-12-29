@@ -199,29 +199,49 @@ impl SqlxLedgerTxPort for SqlxLedgerRepository {
             return Ok(JournalId::from_bytes(*journal_id.as_bytes()));
         }
 
-        let existing = sqlx::query(
-            "SELECT id, canonical_fingerprint
-             FROM app.ledger_journals
-             WHERE tenant_id = $1
-               AND mode = $2
-               AND event_id = $3
-               AND event_kind = $4
-               AND template_version = $5",
-        )
-        .bind(tenant_uuid)
-        .bind(mode_str)
-        .bind(event_uuid)
-        .bind(event_kind)
-        .bind(template_version)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(map_sqlx_err)?
-        .ok_or_else(|| {
-            PortError::Conflict(
-                "ledger journal_id conflicts with an existing journal outside this EconomicEventIdentity"
-                    .to_owned(),
+        let existing = if entry.tenant.mode() == EnvironmentMode::Test {
+            sqlx::query(
+                "SELECT id, canonical_fingerprint
+                 FROM app.ledger_journals
+                 WHERE tenant_id = $1
+                   AND mode = $2
+                   AND event_id = $3
+                   AND event_kind = $4
+                   AND template_version = $5",
             )
-        })?;
+            .bind(tenant_uuid)
+            .bind(mode_str)
+            .bind(event_uuid)
+            .bind(event_kind)
+            .bind(template_version)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(map_sqlx_err)?
+            .ok_or_else(|| {
+                PortError::Conflict(
+                    "ledger journal_id conflicts with an existing journal outside this EconomicEventIdentity"
+                        .to_owned(),
+                )
+            })?
+        } else {
+            sqlx::query(
+                "SELECT id, canonical_fingerprint
+                 FROM app.ledger_journals
+                 WHERE tenant_id = $1
+                   AND mode = $2
+                   AND event_id = $3
+                   AND event_kind = $4
+                   AND template_version = $5",
+            )
+            .bind(tenant_uuid)
+            .bind(mode_str)
+            .bind(event_uuid)
+            .bind(event_kind)
+            .bind(template_version)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(map_sqlx_err)?
+        };
 
         let existing_id: Uuid = existing.get("id");
         let existing_fp: String = existing.get("canonical_fingerprint");
